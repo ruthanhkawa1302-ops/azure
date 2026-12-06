@@ -182,6 +182,84 @@ Thứ tự ưu tiên khi một VM có nhiều cách đi ra: **NAT Gateway → Pu
 - VM cần IP outbound cố định → **NAT Gateway**.
 - Nhân viên làm việc từ xa → **P2S VPN**. Văn phòng → **S2S VPN**. Yêu cầu cao về băng thông và độ ổn định → **ExpressRoute**.
 
+## VNet Peering
+
+> Tổng hợp từ màn hình **VNet → Peerings → + Add** trên Azure Portal (ví dụ: tạo peering từ `app1` sang `app2`).
+
+- Peering nối **2 VNet** để tài nguyên hai bên nói chuyện với nhau bằng **IP private**, traffic đi trên **backbone Microsoft** (không qua Internet, không cần gateway).
+- Cùng region gọi là **VNet peering**, khác region gọi là **Global VNet peering**.
+- Một peering gồm **2 link, mỗi VNet giữ một link**. Portal tạo cả hai link cùng lúc. Trạng thái phải là **Connected** ở cả hai phía thì mới thông.
+- **Address space hai VNet không được trùng nhau.**
+- Peering **không bắc cầu (non-transitive)**: A↔B và B↔C **không** có nghĩa A nói chuyện được với C.
+- Tính phí theo **lượng dữ liệu vào và ra** qua peering (global peering đắt hơn).
+
+Màn hình chia làm 2 nửa:
+
+| Phần | Link được tạo trên | Hướng |
+| --- | --- | --- |
+| **Remote virtual network** | VNet bên kia (`app2`) | `app2` → `app1` |
+| **Local virtual network** | VNet đang mở (`app1`) | `app1` → `app2` |
+
+### Remote virtual network summary
+
+| Tuỳ chọn | Ý nghĩa |
+| --- | --- |
+| **Peering link name** | Tên link nằm trên VNet **remote** (`app2`). Nên đặt theo hướng từ `app2` sang, ví dụ `app2_to_app1` |
+| **Peering type** | **Virtual network**: nối toàn bộ address space hai VNet (thường dùng). **Subnet**: chỉ nối **các subnet được chọn**, phần còn lại không thấy nhau; dùng khi muốn giới hạn phạm vi hoặc khi một phần address space bị trùng |
+| **I know my resource ID** | Nhập thẳng **Resource ID** của VNet remote thay vì chọn từ danh sách. Dùng khi VNet nằm ở **subscription hoặc tenant khác** mà Portal không liệt kê được |
+| **Subscription / Virtual network** | Chọn VNet remote cần nối |
+| **Enable IPv6 only peering** | Chỉ peering dải **IPv6** (đi kèm kiểu Subnet). Bị mờ khi VNet chưa có subnet IPv6 |
+
+### Remote virtual network peering settings (cấu hình trên link của `app2`)
+
+| Tuỳ chọn | Thuộc tính | Ý nghĩa |
+| --- | --- | --- |
+| **Allow 'app2' to access 'app1'** | `allowVirtualNetworkAccess` | Cho phép `app2` gửi traffic tới `app1`. **Mặc định bật**. Tắt đi thì peering vẫn tồn tại nhưng bị chặn chiều này |
+| **Allow 'app2' to receive forwarded traffic from 'app1'** | `allowForwardedTraffic` | Cho `app2` nhận traffic **không xuất phát từ `app1`** mà được một thiết bị trong `app1` (NVA, Azure Firewall) **chuyển tiếp** sang. Cần bật trong hub-spoke có firewall ở hub |
+| **Allow gateway or route server in 'app2' to forward traffic to 'app1'** | `allowGatewayTransit` | `app2` là **hub** có VPN Gateway, ExpressRoute Gateway hoặc Route Server, và **cho `app1` dùng chung** gateway đó để ra on-premises |
+| **Enable 'app2' to use 'app1's remote gateway or route server** | `useRemoteGateways` | Ngược lại: `app2` là **spoke**, đi ra on-premises qua gateway của `app1` |
+
+### Local virtual network summary và settings (cấu hình trên link của `app1`)
+
+Giống hệt phần remote nhưng đảo chiều:
+
+- **Peering link name:** tên link nằm trên `app1`, ví dụ `app1_to_app2`.
+- **Allow 'app1' to access 'app2':** cho `app1` gửi traffic tới `app2`.
+- **Allow 'app1' to receive forwarded traffic from 'app2':** cho `app1` nhận traffic do NVA trong `app2` chuyển tiếp.
+- **Allow gateway or route server in 'app1' to forward traffic to 'app2':** `app1` là hub, cho `app2` dùng gateway.
+- **Enable 'app1' to use 'app2's remote gateway:** `app1` là spoke, dùng gateway của `app2`.
+
+### Quy tắc khi dùng gateway transit
+
+- **Use remote gateway** ở một phía **bắt buộc** phía kia bật **Allow gateway transit**, và phía kia phải **có gateway thật**.
+- VNet bật *Use remote gateway* **không được có gateway riêng**.
+- Một link **không bật đồng thời** *Allow gateway transit* và *Use remote gateway*.
+- Mỗi VNet chỉ dùng **gateway remote của một VNet**.
+
+### Cấu hình theo tình huống
+
+| Tình huống | Access (2 phía) | Forwarded traffic | Gateway transit | Use remote gateway |
+| --- | --- | --- | --- | --- |
+| Hai VNet nói chuyện trực tiếp (lab `app1`↔`app2`) | ✅ | ❌ | ❌ | ❌ |
+| Hub có Azure Firewall/NVA, spoke đi qua firewall | ✅ | ✅ trên link của spoke | ❌ | ❌ |
+| Hub có VPN Gateway, spoke ra on-premises qua hub | ✅ | tuỳ | ✅ trên link của hub | ✅ trên link của spoke |
+| Chỉ cho một chiều truy cập | ✅ một phía, ❌ phía kia | ❌ | ❌ | ❌ |
+
+> Với lab chỉ nối `app1` và `app2`: giữ mặc định (2 ô *Allow access* được tick, 4 ô còn lại bỏ trống), đặt tên link `app1_to_app2` (local) và `app2_to_app1` (remote).
+
+### Peering giữa 2 tenant khác nhau
+
+- Tài khoản tạo peering cần quyền **Network Contributor** (hoặc quyền `peer` trên VNet) **ở cả hai tenant**, thường bằng cách mời làm guest user vào tenant kia.
+- Trên Portal tick **I know my resource ID** rồi dán Resource ID của VNet bên kia (`/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/<vnet>`). Portal sẽ yêu cầu chọn **Directory** để xác thực.
+- Nếu không có quyền cả hai phía: mỗi tenant **tự tạo link của mình**. Link đầu tiên ở trạng thái **Initiated**, khi phía kia tạo link ngược lại thì cả hai chuyển sang **Connected**.
+
+### Lưu ý sau khi tạo
+
+- Khi **thêm hoặc sửa address space** của một VNet đã peering, link chuyển sang trạng thái cần đồng bộ: bấm **Sync** trên peering.
+- **DNS:** Azure DNS mặc định không phân giải tên VM giữa 2 VNet. Dùng **Private DNS Zone** liên kết cả hai VNet, hoặc dùng IP.
+- **NSG** vẫn áp dụng. Service tag `VirtualNetwork` **bao gồm** address space của VNet đã peering.
+- Kiểm tra route bằng **Effective routes** trên NIC của VM: phải có route với next hop type là **VNet peering**.
+
 ## Bổ sung (ngoài slide)
 
 ### Các dải private RFC 1918
