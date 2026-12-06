@@ -779,3 +779,208 @@ Ví dụ tính: 1 Public IP ≈ 64.000 cổng. Pool tối đa 2 VM, mỗi VM 1.0
 - Trên VM: `curl -s ifconfig.me` (hoặc `curl -s https://api.ipify.org`) phải trả về **Public IP của LB** (nếu dùng outbound rule với IP đó).
 - Trên LB, xem metric **SNAT Connection Count**, **Used SNAT Ports** và **Allocated SNAT Ports** để phát hiện cạn cổng.
 - Nếu `curl` ra ngoài bị timeout: kiểm tra rule có nằm đúng backend pool, VM có Public IP riêng gây xung đột không, và NSG có chặn outbound không (mặc định NSG cho phép outbound Internet).
+
+---
+
+# Azure NAT Gateway
+
+> Tổng hợp từ kiến thức về Azure, chưa đối chiếu tài liệu chính thức. Giá, giới hạn và tính năng của SKU mới (StandardV2) thay đổi nhanh, hãy kiểm tra lại trước khi dùng cho việc thật.
+
+## Tổng quan
+
+- **NAT Gateway** là dịch vụ **SNAT outbound** được Azure quản lý hoàn toàn: VM trong subnet đi ra Internet bằng **Public IP của NAT Gateway** thay vì IP riêng hoặc IP ngẫu nhiên.
+- Chỉ xử lý traffic **đi ra** (outbound). **Không** cho Internet kết nối **vào** VM.
+- Gắn vào **subnet**: mọi VM, VMSS trong subnet tự dùng, không cấu hình gì thêm trên từng VM.
+- Không cần route table, không cần thiết bị trung gian, không cần reboot VM.
+- Giải quyết ba vấn đề: (1) **IP outbound cố định, dự đoán được** (để đối tác whitelist), (2) **cạn cổng SNAT**, (3) cách outbound **khuyến nghị** thay cho *default outbound access* đang bị loại bỏ.
+
+```
+VM1, VM2 (subnet) ──► NAT Gateway ──► Public IP / Prefix ──► Internet
+                                ▲
+                      (chỉ trả lời cho kết nối do VM tự khởi tạo)
+```
+
+## Cách hoạt động
+
+- **SNAT (Source NAT):** đổi địa chỉ nguồn (IP private) thành Public IP của NAT Gateway, kèm một **cổng SNAT** riêng cho mỗi kết nối. Gói trả về được dịch ngược về đúng VM.
+- **Cấp cổng động theo nhu cầu (on-demand):** không chia trước cố định cho từng VM. Mọi VM trong subnet **dùng chung kho cổng**, VM nào cần thì lấy. Đây là điểm khác biệt chính với outbound rule của LB (phải chia trước theo số instance).
+- Mỗi Public IP có khoảng **64.512 cổng SNAT** (cho mỗi giao thức TCP và UDP).
+- Một cổng SNAT có thể **dùng lại cho nhiều đích khác nhau** (khác IP đích hoặc cổng đích), nên số kết nối đồng thời thật sự tới nhiều đích lớn hơn nhiều so với số cổng.
+- Chỉ có **TCP và UDP**. **ICMP không được hỗ trợ**, không ping ra ngoài qua NAT Gateway để kiểm tra.
+- **Idle timeout** của kết nối: mặc định **4 phút**, chỉnh được **4 đến 120 phút**. Hết timeout, nếu có gói tin tới kết nối đã mất thì nhận RST.
+- Chỉ áp dụng cho traffic **đi Internet**. Traffic nội bộ (cùng VNet, VNet peering, VPN/ExpressRoute), Service Endpoint và Private Endpoint **không đi qua** NAT Gateway.
+
+## SKU
+
+| | Standard | StandardV2 |
+| --- | --- | --- |
+| Zone | **Không zone** (Azure tự chọn) hoặc **zonal** (ghim một zone) | **Zone-redundant** (tự trải mọi zone) |
+| Public IP đi kèm | Public IP **Standard** | Public IP **StandardV2** |
+| IPv6 | Không | **Có** |
+| Throughput | Thấp hơn | Cao hơn (khoảng gấp đôi) |
+| Tối đa public IP | 16 | 16 |
+| Phù hợp | Phần lớn lab và workload thường | Cần chịu lỗi zone, IPv6, throughput lớn |
+
+> Basic Public IP **không** dùng được với NAT Gateway. Trộn SKU là lỗi hay gặp.
+
+## Địa chỉ IP outbound
+
+- Có thể gắn **Public IP** (Standard, Static) và/hoặc **Public IP Prefix** (dải liên tiếp, ví dụ `/28` = 16 IP).
+- **Tối đa 16 Public IP** cho một NAT Gateway.
+- Công thức: tổng cổng SNAT ≈ **số IP × 64.512**. Ví dụ 16 IP ≈ **1.032.192 cổng**.
+- Dùng **Prefix** khi đối tác muốn whitelist cả một dải thay vì từng IP.
+- IP phải **cùng zone** với NAT Gateway nếu NAT Gateway là zonal.
+- Public IP của NAT Gateway **khác** với Public IP của Load Balancer. Khách thấy IP của LB khi vào, nhưng server đối tác thấy IP của NAT Gateway khi VM gọi ra.
+
+## Phạm vi và kết nối
+
+| Quy tắc | Chi tiết |
+| --- | --- |
+| Gắn theo **subnet** | Một subnet chỉ gắn được **một** NAT Gateway |
+| Một NAT Gateway dùng cho **nhiều subnet** | Được, nhưng phải **cùng một VNet** |
+| NAT Gateway **không trải nhiều VNet** | Mỗi VNet cần NAT Gateway riêng |
+| **GatewaySubnet** (VPN/ExpressRoute Gateway) | **Không** gắn được |
+| Subnet có tài nguyên **Basic SKU** (Basic LB, Basic Public IP) | Không dùng chung được |
+| **AzureFirewallSubnet** | Gắn được, để firewall có thêm cổng SNAT |
+| Đã có NAT Gateway | Áp dụng ngay cho VM hiện có, kết nối ra đang chạy có thể bị ngắt |
+
+## Thứ tự ưu tiên outbound
+
+Khi một VM có nhiều đường ra, đường được chọn là:
+
+1. **NAT Gateway** gắn vào subnet.
+2. **Public IP gắn trực tiếp vào VM** (instance-level).
+3. **Outbound rule của Load Balancer**.
+4. **Default outbound access** (IP ngẫu nhiên, đang bị loại bỏ, nên VNet mới thường mặc định là **private subnet**).
+
+Nếu có **UDR `0.0.0.0/0`** trỏ về firewall/NVA thì traffic đi theo route đó, không qua NAT Gateway.
+
+## Làm việc cùng Load Balancer
+
+- **Inbound** (client → VM) qua Load Balancer, **outbound** (VM → Internet) qua NAT Gateway. Hai việc độc lập, dùng chung được.
+- Khi subnet có NAT Gateway, **outbound rule của LB** và SNAT mặc định của rule chia tải **không còn tác dụng** cho subnet đó. Có thể bỏ outbound rule cho gọn.
+- Vì vậy với bài lab 2 nginx, **NAT Gateway thay cho outbound rule** (nhưng tốn thêm tiền).
+
+## So sánh các cách outbound
+
+| | NAT Gateway | LB outbound rule | Public IP trên VM | Azure Firewall | Default outbound |
+| --- | --- | --- | --- | --- | --- |
+| IP cố định | Có | Có | Có (mỗi VM một IP) | Có | **Không** |
+| Cấp cổng | **Động**, dùng chung | **Chia trước** theo pool | Đủ cho một VM | Theo firewall | Ít, không đảm bảo |
+| Nguy cơ cạn cổng | Thấp | **Cao** nếu pool lớn | Thấp | Thấp | Cao |
+| Lọc theo FQDN, kiểm tra traffic | Không | Không | Không | **Có** | Không |
+| Cho phép inbound | Không | Không | **Có** (rủi ro) | Qua DNAT | Không |
+| Cấu hình | Gắn subnet | Tạo rule + pool | Gắn từng VM | UDR + firewall | Tự động |
+| Chi phí | Trung bình | Thấp | IP/VM | Cao | Miễn phí |
+| Khuyến nghị | **Có** | Chấp nhận được | Lab | Doanh nghiệp | Không |
+
+## Chi phí (tham khảo)
+
+| Khoản | Mức tham khảo |
+| --- | --- |
+| NAT Gateway Standard | khoảng **$0.045/giờ** (khoảng $32/tháng) |
+| Dữ liệu xử lý | khoảng **$0.045/GB** |
+| Public IP Standard | khoảng $0.005/giờ |
+
+- Tính tiền **ngay khi tạo**, kể cả không có traffic.
+- Với lab ngắn (2 giờ) tốn khoảng $0.1; để quên một tháng thêm **khoảng $35 đến $40**.
+- Xong lab nên **xoá cả resource group** (hoặc gỡ NAT Gateway khỏi subnet rồi xoá).
+
+## Tạo NAT Gateway
+
+**Trên Portal:** *NAT gateways → Create*, rồi điền các tab:
+
+| Tab | Ô | Ý nghĩa |
+| --- | --- | --- |
+| Basics | Name, Region, SKU | Tên, region (cùng VNet), SKU |
+| Basics | TCP idle timeout | 4 đến 120 phút (mặc định 4) |
+| Basics | Availability zone | No zone / zone cụ thể (Standard) |
+| Outbound IP | Public IP addresses / Prefixes | Chọn hoặc tạo Public IP, prefix |
+| Networking | Virtual network, Subnets | Chọn VNet và subnet muốn dùng |
+
+**Bằng Azure CLI** (hỏi xác nhận và kiểm tra subscription trước khi chạy):
+
+```powershell
+$rg = "rg-lb-lab"
+
+# 1. Public IP Standard cho NAT Gateway
+az network public-ip create -g $rg -n pip-nat --sku Standard --allocation-method Static
+
+# 2. Tạo NAT Gateway
+az network nat gateway create -g $rg -n natgw-web `
+  --public-ip-addresses pip-nat --idle-timeout 10
+
+# 3. Gắn vào subnet
+az network vnet subnet update -g $rg --vnet-name vnet-lb -n snet-web `
+  --nat-gateway natgw-web
+
+# 4. Kiểm tra (chạy trên VM): phải ra IP của pip-nat
+#    curl -s ifconfig.me
+az network public-ip show -g $rg -n pip-nat --query ipAddress -o tsv
+
+# 5. Gỡ khỏi subnet khi xong
+az network vnet subnet update -g $rg --vnet-name vnet-lb -n snet-web --remove natGateway
+```
+
+## Liên hệ với Private subnet
+
+- Khi bật **Private subnet** (không có default outbound), VM **không ra Internet** cho đến khi bạn cấu hình outbound rõ ràng.
+- **NAT Gateway là cách được khuyến nghị** để cấp lại outbound cho private subnet.
+- Sau khi đổi trạng thái subnet, VM đang chạy cần **Stop (deallocate) rồi Start** mới có hiệu lực.
+
+## Giám sát (Azure Monitor)
+
+| Metric | Ý nghĩa |
+| --- | --- |
+| **Total SNAT Connection Count** | Tổng số kết nối SNAT, tách theo trạng thái (Failed, Successful...) |
+| **Dropped Packets** | Gói bị loại (nguyên nhân thường là cạn cổng SNAT) |
+| **Bytes / Packets** | Lưu lượng đi qua |
+| **Datapath Availability** | Mức sẵn sàng của đường dữ liệu |
+
+Cảnh báo nên đặt: **kết nối SNAT failed tăng** hoặc **dropped packets > 0**.
+
+## Xử lý sự cố
+
+**Không ra Internet được:**
+1. Đã **gắn NAT Gateway vào đúng subnet** chưa (xem tab *Subnets* của NAT Gateway)?
+2. Public IP của NAT Gateway là **Standard** và **đã gắn**?
+3. Subnet có tài nguyên **Basic SKU** không?
+4. **NSG** hoặc **UDR** có chặn outbound không (UDR `0.0.0.0/0` về firewall bỏ qua NAT Gateway)?
+5. VM có **DNS** phân giải được không? `curl -v` để thấy lỗi cụ thể.
+6. Đang dùng **ping** để kiểm tra? ICMP không hoạt động qua NAT Gateway, hãy dùng `curl` hoặc `Test-NetConnection -Port 443`.
+
+**Kết nối ra chập chờn, timeout hoặc bị ngắt:**
+- **Cạn cổng SNAT:** nhiều kết nối ra đồng thời đến **cùng một IP:port đích**. Cách xử lý: thêm Public IP, dùng **connection pooling / keep-alive**, đừng mở kết nối mới cho mỗi request, thêm **retry với backoff**.
+- **Idle timeout** ngắt kết nối nhàn rỗi: tăng timeout hoặc bật **TCP keep-alive** trong ứng dụng.
+- Nhiều VM cùng gọi một dịch vụ giới hạn theo IP (ví dụ API có rate limit): tất cả cùng dùng **chung IP** của NAT Gateway nên cùng chạm giới hạn.
+
+## Hạn chế cần nhớ
+
+- Chỉ **outbound**: không cho Internet kết nối vào VM (muốn inbound dùng **Load Balancer**, **Public IP**, **Application Gateway**...).
+- **Không** hỗ trợ ICMP.
+- **Một NAT Gateway chỉ trong một VNet**; **một subnet chỉ một NAT Gateway**.
+- Không gắn vào **GatewaySubnet**.
+- Không dùng chung với tài nguyên **Basic SKU**.
+- **Standard** không tự chịu lỗi zone nếu zonal (cần StandardV2 hoặc thiết kế nhiều NAT Gateway theo zone).
+- Không lọc theo tên miền (FQDN): cần lọc thì dùng **Azure Firewall**.
+- Không tự chọn được IP cụ thể cho từng VM: mọi VM trong subnet cùng ra bằng chung nhóm IP.
+
+## Chọn nhanh
+
+| Nhu cầu | Chọn |
+| --- | --- |
+| VM cần ra Internet ổn định, IP cố định | **NAT Gateway** |
+| Nhiều VM, nhiều kết nối ra đồng thời | **NAT Gateway** (thêm IP khi cần) |
+| Cần lọc outbound theo domain, kiểm tra traffic | **Azure Firewall** (có thể kết hợp NAT Gateway ở AzureFirewallSubnet để thêm cổng) |
+| Chỉ lab ngắn, tiết kiệm | Public IP trên VM hoặc outbound rule của LB |
+| Cần cho Internet vào VM | Không phải NAT Gateway: dùng **LB / App Gateway / Public IP** |
+| Dùng AKS | Chọn outbound type dùng **NAT Gateway** |
+
+## Tóm tắt nhanh
+
+- NAT Gateway = **SNAT outbound được quản lý**, gắn theo **subnet**, **chỉ đi ra**.
+- Mỗi Public IP có khoảng **64.512 cổng**, tối đa **16 IP**; cổng được cấp **động và dùng chung**.
+- **Ưu tiên cao nhất** trong các cách outbound, thay cho outbound rule của LB và default outbound.
+- Cần **Public IP Standard** và **không** dùng chung với tài nguyên Basic.
+- Idle timeout 4 đến 120 phút, **không ICMP**, không lọc FQDN.
+- Có chi phí **theo giờ và theo GB** ngay khi tạo, xong lab nhớ xoá.
