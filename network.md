@@ -292,3 +292,350 @@ Công thức: **IP dùng được = 2^(32 − prefix) − 5**
 - Địa chỉ `.1` (default gateway) là địa chỉ ảo của Azure. Nó không phản hồi ping, vì vậy `tracert` không hiển thị hop thật bên trong VNet.
 - Muốn kiểm tra kết nối, dùng **Network Watcher** (IP flow verify, Connection troubleshoot) hoặc test trực tiếp bằng TCP (ví dụ `Test-NetConnection -Port 443` trên PowerShell).
 - Ping giữa hai VM chỉ thành công khi NSG và firewall của hệ điều hành cho phép ICMP.
+
+---
+
+# Azure Load Balancer
+
+> Phần này tổng hợp từ kiến thức về Azure, không lấy từ slide. Giá và giới hạn thay đổi theo thời gian, hãy đối chiếu tài liệu chính thức trước khi dùng cho việc thật.
+
+## Tổng quan
+
+- **Azure Load Balancer (LB)** là dịch vụ cân bằng tải **Layer 4** (TCP/UDP), phân phối **flow** đến các tài nguyên trong backend pool.
+- Hoạt động kiểu **pass-through**: LB không kết thúc kết nối, không đọc nội dung HTTP, không giải mã TLS. Client nối thẳng tới VM, chỉ có địa chỉ đích được dịch (DNAT).
+- Hiệu năng cao, độ trễ thấp, xử lý hàng triệu flow.
+- LB **không** làm: routing theo URL/host, TLS termination, WAF, cookie affinity. Những việc đó thuộc về **Application Gateway** hoặc **Front Door**.
+
+## Các loại LB
+
+| Loại | Frontend | Dùng khi |
+| --- | --- | --- |
+| **Public (external) LB** | Public IP | Đưa traffic từ Internet vào các VM (web server, game server...) |
+| **Internal (private) LB** | IP private trong một subnet | Phân tải giữa các tầng bên trong (web → app → DB), hoặc từ on-premises qua VPN/ExpressRoute |
+| **Cross-region (Global) LB** | Public IP anycast tĩnh toàn cầu | Phân tải giữa nhiều **Public LB regional** ở các region khác nhau, có failover giữa region |
+| **Gateway LB** | IP private | Chèn thiết bị mạng bên thứ ba (firewall, IDS/IPS - NVA) vào đường đi của traffic một cách trong suốt |
+
+## SKU
+
+| | Basic | Standard | Gateway |
+| --- | --- | --- | --- |
+| Trạng thái | **Đã ngừng hỗ trợ (30/09/2025)**, không dùng nữa | Dùng cho mọi triển khai mới | Chuyên cho NVA |
+| SLA | Không | **99.99%** | |
+| Availability Zones | Không | **Có** (zonal hoặc zone-redundant) | |
+| Backend pool | Tối đa 300, chỉ VM trong 1 availability set hoặc VMSS | Tối đa khoảng 1000 instance, mọi VM/VMSS trong VNet | |
+| Bảo mật | Mở mặc định | **Đóng mặc định**, phải có NSG cho phép | |
+| Health probe | TCP, HTTP | TCP, HTTP, HTTPS | |
+| HA Ports | Không | Có (Internal LB) | |
+| Metrics, diagnostics | Rất hạn chế | Azure Monitor đầy đủ | |
+| Tính phí | Miễn phí | Có | Có |
+
+> Không trộn SKU: Public IP và LB phải **cùng SKU** (Standard với Standard). Thực tế chỉ cần dùng Standard.
+
+## Các thành phần
+
+```
+Client → Frontend IP ──► Load-balancing rule ──► Backend pool (VM1, VM2, ...)
+                              ▲
+                       Health probe (kiểm tra từng VM)
+```
+
+### 1. Frontend IP configuration
+
+- Địa chỉ mà client gọi tới. Public LB dùng **Public IP Standard** (luôn **Static**); Internal LB dùng IP private của subnet (static hoặc dynamic).
+- Một LB có thể có **nhiều frontend IP**, mỗi IP phục vụ một dịch vụ khác nhau.
+- Public IP Standard có thể là **zone-redundant** (tồn tại ở mọi zone) hoặc **zonal** (gắn một zone).
+
+### 2. Backend pool
+
+- Danh sách tài nguyên nhận traffic. Hai cách cấu hình:
+  - **Theo NIC:** chọn NIC của VM/VMSS. Các VM phải nằm trong **cùng VNet** với LB.
+  - **Theo địa chỉ IP:** nhập IP private, dùng cho container hoặc tài nguyên không có NIC trong Portal. IP phải nằm trong VNet của LB.
+- Có thể gồm VM đơn lẻ, VM trong availability set, hoặc **Virtual Machine Scale Set (VMSS)**.
+- Một NIC có thể thuộc nhiều backend pool (của nhiều LB khác nhau, nhưng tối đa một LB public và một LB internal).
+- Nên đặt các VM ở **availability set hoặc khác zone** để một lỗi phần cứng không làm cả pool chết.
+
+### 3. Health probe
+
+LB gửi probe đến từng instance để quyết định **instance nào được nhận traffic mới**.
+
+| Giao thức | Điều kiện coi là healthy |
+| --- | --- |
+| **TCP** | Bắt tay 3 bước thành công trên cổng chỉ định |
+| **HTTP** | Đường dẫn probe (ví dụ `/`) trả về **HTTP 200** trong thời gian timeout |
+| **HTTPS** | Giống HTTP nhưng qua TLS (LB **không kiểm tra chứng chỉ**, self-signed vẫn được) |
+
+- Tham số: **port**, **path** (HTTP/HTTPS), **interval** (khoảng cách giữa 2 probe, tối thiểu 5 giây), **số lần fail liên tiếp** (probe threshold) trước khi đánh dấu unhealthy. Giá trị mặc định khác nhau giữa Portal và CLI (CLI: 15 giây, 2 lần), nên kiểm tra khi tạo.
+- Nguồn probe luôn là IP ảo **`168.63.129.16`** (dịch vụ nền tảng của Azure). **Không được chặn IP này** trong NSG hay firewall của hệ điều hành. NSG có sẵn rule mặc định `AllowAzureLoadBalancerInBound` (service tag `AzureLoadBalancer`) để cho phép.
+- Khi probe fail:
+  - **Không gửi flow mới** đến instance đó.
+  - Các kết nối **TCP đang có vẫn tiếp tục** cho tới khi kết thúc; UDP không bảo đảm.
+  - Khi probe thành công trở lại, instance **tự quay lại pool**.
+  - Nếu **mọi** instance đều unhealthy: không có flow mới nào được gửi đi (Standard LB vẫn giữ các kết nối TCP đang có).
+- Ứng dụng nên có endpoint health riêng (ví dụ `/healthz`) phản ánh tình trạng thật, thay vì chỉ kiểm tra port mở.
+
+### 4. Load-balancing rule
+
+Quy định: *traffic vào frontend IP:port nào thì chuyển đến backend pool:port nào, dùng probe nào*.
+
+| Tuỳ chọn | Ý nghĩa |
+| --- | --- |
+| Frontend IP, protocol (TCP/UDP/All), port | Điểm vào |
+| Backend pool, backend port | Đích; backend port **có thể khác** frontend port (80 → 8080) |
+| Health probe | Probe quyết định instance nào healthy |
+| **Session persistence** (distribution mode) | Xem bảng bên dưới |
+| **Idle timeout** | Thời gian giữ kết nối TCP không có dữ liệu: 4 đến 30 phút (mặc định 4) |
+| **TCP reset** | Gửi RST khi hết idle timeout để hai phía biết kết nối đã đóng |
+| **Floating IP** (Direct Server Return) | Giữ nguyên IP đích là frontend IP khi đến VM, cần cho SQL Always On, nhiều IP trên cùng cổng |
+| **Outbound SNAT** | Có dùng rule này để SNAT cho traffic ra hay không (nên tắt khi dùng outbound rule riêng hoặc NAT Gateway) |
+| **HA Ports** | Rule với protocol `All` và port `0`: cân bằng **mọi cổng, mọi giao thức** cùng lúc. Chỉ có ở **Internal Standard LB**, dùng cho NVA |
+
+**Distribution mode (thuật toán chia tải):**
+
+| Mode | Hash theo | Hiệu ứng |
+| --- | --- | --- |
+| **Default (5-tuple)** | IP nguồn, cổng nguồn, IP đích, cổng đích, giao thức | Mỗi kết nối mới có thể vào VM khác nhau. Cùng một kết nối luôn đến cùng VM |
+| **Client IP (2-tuple)** | IP nguồn, IP đích | Cùng client IP luôn vào cùng VM (sticky) |
+| **Client IP and protocol (3-tuple)** | IP nguồn, IP đích, giao thức | Giống 2-tuple nhưng tách theo TCP/UDP |
+
+> Vì là hash chứ không phải round-robin, khi test bằng trình duyệt (giữ kết nối keep-alive) bạn có thể thấy cứ vào một VM. Dùng `curl` nhiều lần (mỗi lần cổng nguồn khác nhau) hoặc gọi từ nhiều máy để thấy luân phiên. Phân bố là **ngẫu nhiên theo hash**, không đảm bảo xen kẽ đúng thứ tự A-B-A-B.
+
+### 5. Inbound NAT rule
+
+- Ánh xạ một **cổng riêng của frontend** sang **một VM cụ thể** (không chia tải).
+- Ví dụ: `PublicIP:50001 → VM1:22`, `PublicIP:50002 → VM2:22` để SSH vào từng VM qua một IP chung.
+- Có thể tạo theo từng VM, hoặc **theo pool** (tự cấp dãy cổng cho các instance, hợp với VMSS).
+- Chỉ nên dùng cho lab. Môi trường thật dùng **Bastion** hoặc **JIT**.
+
+### 6. Outbound rule và SNAT
+
+- Khi VM đi ra Internet qua LB, địa chỉ nguồn bị đổi sang Public IP của LB bằng **SNAT**. Mỗi Public IP có khoảng **64.000 cổng SNAT** dùng chung cho cả pool.
+- Số cổng chia cho mỗi VM phụ thuộc kích thước backend pool (pool càng lớn, mỗi VM càng ít cổng). Hết cổng sẽ gây **SNAT port exhaustion**: kết nối ra thất bại ngẫu nhiên.
+- Giải pháp: thêm Public IP vào outbound rule, **hoặc dùng NAT Gateway** (khuyến nghị). Khi subnet có NAT Gateway, nó được ưu tiên hơn outbound rule của LB.
+- **Standard LB không tự cho VM ra Internet** nếu bạn chưa cấu hình outbound (rule, NAT Gateway hoặc Public IP). Đây là nguyên nhân hay gặp khi `apt update` bị treo trong lab.
+- Traffic **nội bộ trong VNet** không đi qua SNAT.
+
+## Bảo mật
+
+- Standard LB **đóng theo mặc định**: phải có **NSG** (gắn vào subnet hoặc NIC) cho phép traffic đến cổng backend. Thiếu NSG thì client không vào được, dù LB cấu hình đúng.
+- NSG áp dụng trên **VM**, không phải trên LB. Source của traffic client trong NSG là **IP thật của client** (LB pass-through, không che IP nguồn).
+- Backend VM **không cần Public IP**. Nên để VM chỉ có IP private, truy cập qua LB.
+- Cho phép `AzureLoadBalancer` (168.63.129.16) trong NSG để probe hoạt động.
+- Cần lọc tầng ứng dụng, chống tấn công web → đặt **Application Gateway + WAF** hoặc **Front Door** phía trước.
+- Public IP Standard hỗ trợ **DDoS protection** (mức Network/IP Protection là tuỳ chọn trả phí; hạ tầng Azure đã có bảo vệ cơ bản).
+
+## Tính sẵn sàng cao
+
+- **Zone-redundant frontend:** frontend tồn tại ở mọi zone, một zone chết thì LB vẫn nhận traffic. Đặt VM ở **nhiều zone** để backend cũng sống sót.
+- **Zonal frontend:** gắn một zone cụ thể, dùng khi cần ghim vị trí.
+- Nếu không có zone (region không hỗ trợ), dùng **Availability Set** (khác fault domain và update domain).
+- **Cross-region LB:** đặt trước nhiều Public LB regional, dùng một IP anycast; nếu cả region lỗi, traffic chuyển sang region khác. Cần **home region** để tạo, backend phải là Standard Public LB.
+- **Health probe + nhiều instance** là cơ chế chính để tự loại instance hỏng.
+
+## Hạn chế cần nhớ
+
+- **Hairpin (loopback) của Internal LB:** VM trong backend pool **không gọi được frontend IP của chính Internal LB đó** (kết nối có thể trùng chính nó và bị rớt). Dùng LB riêng cho tầng khác, hoặc gọi trực tiếp.
+- LB không giữ session theo cookie (cần App Gateway nếu muốn cookie-based affinity).
+- Không hỗ trợ ICMP đến frontend: **không ping được Public IP của LB**; test bằng `curl`, `Test-NetConnection -Port 80` hoặc `tcping`.
+- IP nguồn probe và IP của LB không ping được.
+- Giới hạn Standard (tham khảo): backend pool khoảng 1000 instance, 600 frontend IP configuration, 1500 rule (rule + inbound NAT). Giới hạn thật xem tài liệu Azure subscription limits.
+- Không trộn Basic với Standard trong cùng cấu hình.
+
+## So sánh với các dịch vụ khác
+
+| Dịch vụ | Layer | Phạm vi | Chức năng chính |
+| --- | --- | --- | --- |
+| **Load Balancer** | L4 | Regional (hoặc Global tier) | Chia tải TCP/UDP, nhanh, rẻ |
+| **Application Gateway** | L7 | Regional | Routing theo URL/host, TLS termination, cookie affinity, WAF |
+| **Front Door** | L7 | Global | CDN, WAF, tăng tốc, chuyển vùng HTTP/HTTPS |
+| **Traffic Manager** | DNS | Global | Trỏ DNS đến endpoint tốt nhất; traffic không đi qua nó |
+| **Azure Firewall** | L3–L7 | Regional | Lọc và kiểm soát traffic, không phải để chia tải |
+
+Cách chọn nhanh:
+
+- Traffic không phải HTTP (SQL, game, RDP, MQTT...) hoặc cần tốc độ tối đa → **Load Balancer**.
+- Web app một region, cần WAF hoặc URL routing → **Application Gateway**.
+- Web app nhiều region, cần CDN → **Front Door**.
+- Kết hợp phổ biến: **Front Door → Application Gateway → Load Balancer (internal) → VM**.
+
+## Giám sát và xử lý sự cố
+
+**Metrics (Azure Monitor, cần Standard):**
+
+| Metric | Ý nghĩa |
+| --- | --- |
+| **Data Path Availability** | Frontend có đang đáp ứng không (gần như 100% khi bình thường) |
+| **Health Probe Status** | Tỷ lệ probe thành công; giảm xuống khi VM bị loại. Tách theo **backend IP** để thấy VM nào |
+| **Byte Count / Packet Count** | Lưu lượng đi qua LB |
+| **SNAT Connection Count** | Số kết nối SNAT; theo dõi để phát hiện cạn cổng |
+| **Allocated SNAT Ports / Used SNAT Ports** | Cổng SNAT đã cấp và đã dùng |
+
+Ngoài ra có **Insights → Topology** (sơ đồ trực quan) và **Backend health** (trạng thái từng instance), và có thể bật **diagnostic logs** gửi về Log Analytics.
+
+**Checklist khi không truy cập được qua LB:**
+
+1. Backend VM có đang chạy dịch vụ và **lắng nghe đúng cổng** (`ss -tlnp | grep :80`)?
+2. **Probe** đang healthy chưa? Xem *Health Probe Status* / *Backend health*.
+3. **NSG** có cho phép cổng dịch vụ từ Internet và cho `AzureLoadBalancer` không?
+4. **Firewall trong OS** (ufw, firewalld, Windows Firewall) có chặn cổng hoặc `168.63.129.16` không?
+5. Rule có **đúng backend pool, đúng probe, đúng cổng**; VM đã **thực sự nằm trong pool** chưa?
+6. Public IP và LB **cùng SKU** chưa? Public IP là Standard Static chưa?
+7. Đang test từ một VM trong pool tới Internal LB của chính pool đó (hairpin)?
+8. VM ra Internet được chưa (nếu cài gói)? Standard LB cần outbound rule hoặc NAT Gateway.
+9. Dùng **Network Watcher → IP flow verify / Connection troubleshoot** để xem NSG có chặn không.
+
+## Chi phí (tham khảo, đối chiếu trang giá của Azure)
+
+| Khoản | Mức tham khảo |
+| --- | --- |
+| Standard LB, 5 rule đầu | khoảng $0.025/giờ |
+| Mỗi rule bổ sung | khoảng $0.01/giờ |
+| Dữ liệu xử lý (cả inbound lẫn outbound) | khoảng $0.005/GB |
+| Public IP Standard | khoảng $0.005/giờ |
+| Cross-region LB | tính thêm phí theo giờ và dữ liệu |
+| Basic LB | miễn phí nhưng đã ngừng hỗ trợ |
+
+- Standard LB **tính tiền ngay khi tạo**, kể cả không có traffic. Lab xong nên xoá cả resource group.
+- Đã tính cả 2 VM B1s và Public IP, để quên 1 tháng khoảng **$45** như đề bài.
+
+## Tạo bằng Azure CLI (mẫu cho lab 2 web server)
+
+> Hỏi xác nhận và kiểm tra subscription (`az account show`) trước khi chạy. Đây là mẫu, đổi tên và region cho phù hợp.
+
+```powershell
+$rg = "rg-lb-lab"; $loc = "southeastasia"
+
+# 1. Resource group, VNet, subnet, NSG (mở cổng 80)
+az group create -n $rg -l $loc
+az network vnet create -g $rg -n vnet-lb --address-prefixes 10.0.0.0/16 `
+  --subnet-name snet-web --subnet-prefixes 10.0.1.0/24
+az network nsg create -g $rg -n nsg-web
+az network nsg rule create -g $rg --nsg-name nsg-web -n allow-http `
+  --priority 100 --access Allow --protocol Tcp --direction Inbound `
+  --destination-port-ranges 80
+
+# 2. Availability set và 2 VM (không Public IP; nginx cài bằng cloud-init)
+az vm availability-set create -g $rg -n avset-web
+# VM1, VM2: az vm create -g $rg -n vm1 --availability-set avset-web `
+#   --vnet-name vnet-lb --subnet snet-web --nsg nsg-web --public-ip-address "" `
+#   --image Ubuntu2204 --size Standard_B1s --custom-data cloud-init.txt ...
+
+# 3. Public IP + Load Balancer + backend pool + probe + rule
+az network public-ip create -g $rg -n pip-lb --sku Standard --allocation-method Static
+az network lb create -g $rg -n lb-web --sku Standard `
+  --public-ip-address pip-lb --frontend-ip-name fe-web --backend-pool-name be-web
+az network lb probe create -g $rg --lb-name lb-web -n probe-http `
+  --protocol Http --port 80 --path / --interval 5 --threshold 2
+az network lb rule create -g $rg --lb-name lb-web -n rule-http `
+  --protocol Tcp --frontend-port 80 --backend-port 80 `
+  --frontend-ip-name fe-web --backend-pool-name be-web --probe-name probe-http
+
+# 4. Gắn NIC của từng VM vào backend pool (lặp cho vm2)
+az network nic ip-config address-pool add -g $rg --nic-name vm1VMNic `
+  --ip-config-name ipconfigvm1 --lb-name lb-web --address-pool be-web
+
+# 5. Test: gọi nhiều lần
+1..10 | ForEach-Object { curl.exe -s http://<public-ip> }
+
+# 6. Dọn dẹp
+az group delete -n $rg --yes --no-wait
+```
+
+Trang chủ nginx nên in ra tên VM để phân biệt (ví dụ trong cloud-init: `echo "Hello from $(hostname)" > /var/www/html/index.html`).
+
+**Thử failover:** trên một VM chạy `sudo systemctl stop nginx`, đợi khoảng 10–30 giây, chạy lại vòng `curl`: chỉ còn một tên VM. Xem *Health Probe Status* (tách theo backend IP) trong **Metrics** của LB để thấy VM bị loại. `sudo systemctl start nginx` thì VM quay lại.
+
+## Tóm tắt nhanh
+
+- LB = **L4, pass-through, hash 5-tuple**, không phải round-robin.
+- Gồm **frontend IP, backend pool, health probe, load-balancing rule** (cộng inbound NAT rule và outbound rule).
+- **Standard SKU**: bảo mật mặc định đóng (cần NSG), hỗ trợ zone, SLA 99.99%. Basic đã ngừng.
+- Probe đến từ **168.63.129.16**, không được chặn.
+- Probe fail → **ngừng gửi flow mới**, TCP đang chạy vẫn tiếp tục; probe ok lại → tự quay về pool.
+- Standard LB **không tự cho VM ra Internet**: dùng **NAT Gateway** hoặc outbound rule.
+- Cần L7 (URL, WAF, TLS) → **Application Gateway / Front Door**, không phải LB.
+- Lab xong **xoá resource group** để khỏi mất tiền.
+
+---
+
+## Tạo rule trên Azure Portal (Create load balancer → tab Inbound rules)
+
+> Tổng hợp từ hai panel trên Portal khi tạo LB: **Add load balancing rule** và **Add inbound NAT rule**. Hai loại rule này có mục đích khác nhau:
+
+| | Load balancing rule | Inbound NAT rule |
+| --- | --- | --- |
+| Mục đích | **Chia tải** một cổng cho **cả backend pool** | Chuyển **một cổng riêng** đến **một VM cụ thể** |
+| Cần health probe | Có | Không |
+| Ví dụ | `PublicIP:80` → nginx trên VM1 hoặc VM2 | `PublicIP:50001` → `VM1:22` (SSH) |
+| Dùng cho lab này | **Bắt buộc** | Tuỳ chọn (để SSH vào từng VM khi VM không có Public IP) |
+
+Thứ tự nên làm: tạo **Frontend IP** và **Backend pool** ở các tab trước, vì panel rule chỉ cho chọn những thứ đã có. Ô **Health probe** sẽ mờ ("No existing probes") cho đến khi bạn bấm **Create new** để tạo probe.
+
+### 1. Add load balancing rule
+
+| Ô | Ý nghĩa | Gợi ý cho lab nginx |
+| --- | --- | --- |
+| **Name** | Tên rule | `rule-http` |
+| **IP version** | IPv4 hoặc IPv6, phải khớp với frontend IP | IPv4 |
+| **Frontend IP address** | Frontend IP nhận traffic (chọn từ tab *Frontend IP configuration*) | Public IP đã tạo |
+| **Backend pool** | Nhóm VM nhận traffic (chọn từ tab *Backend pools*) | Pool chứa 2 VM nginx |
+| **Protocol** | TCP hoặc UDP | TCP |
+| **Port** | **Cổng frontend**: cổng mà client gọi tới | 80 |
+| **Backend port** | Cổng trên VM nhận traffic, **có thể khác** cổng frontend | 80 |
+| **Health probe** | Probe dùng để biết VM nào healthy. Bấm **Create new** để tạo (protocol, port, path, interval) | HTTP, port 80, path `/` |
+| **Session persistence** | Xem bảng bên dưới | None |
+| **Idle timeout (minutes)** | Thời gian giữ kết nối TCP khi không có dữ liệu. Mặc định **4**, tối đa 30 | Giữ 4 |
+| **Enable TCP Reset** | Gửi gói RST khi hết idle timeout, để hai phía biết kết nối đã đóng thay vì treo | Tuỳ chọn, bật cũng được |
+| **Enable Floating IP** | Giữ nguyên **IP đích là frontend IP** khi gói tin đến VM (Direct Server Return). VM phải được cấu hình loopback với IP đó. Cần cho SQL Always On | **Bỏ trống** |
+| **Outbound SNAT** | Xem bên dưới | Giữ mặc định (khuyến nghị) |
+
+**Session persistence (chế độ chia tải):**
+
+| Giá trị trên Portal | Hash theo | Ý nghĩa |
+| --- | --- | --- |
+| **None** | 5-tuple (IP nguồn, cổng nguồn, IP đích, cổng đích, giao thức) | Mặc định. Kết nối mới có thể vào VM khác nhau. Dùng để thấy phản hồi **luân phiên** giữa 2 VM |
+| **Client IP** | 2-tuple (IP nguồn, IP đích) | Cùng client IP luôn vào cùng một VM (sticky) |
+| **Client IP and protocol** | 3-tuple (thêm giao thức) | Giống trên nhưng tách TCP và UDP |
+
+**Outbound source network address translation (SNAT)**, chọn 1 trong 2:
+
+| Lựa chọn | Ý nghĩa |
+| --- | --- |
+| **(Recommended) Use outbound rules to provide backend pool members access to the internet** | VM ra Internet qua **outbound rule** (tab *Outbound rules* kế tiếp), kiểm soát được số Public IP và cổng SNAT. Hoặc dùng NAT Gateway ở subnet |
+| **Use default port allocation to provide backend pool members with a minimal set of SNAT ports** | Dùng cấp phát mặc định, số cổng SNAT rất ít, dễ **cạn cổng**. Không khuyến nghị |
+
+> Lưu ý: cổng SNAT không liên quan đến traffic **vào**. Rule này chỉ ảnh hưởng đến việc VM trong pool **đi ra** Internet (ví dụ `apt update`). Với lab, nếu VM chưa có outbound thì cài nginx sẽ treo, nên cài nginx bằng cloud-init hoặc cấu hình outbound/NAT Gateway trước.
+
+### 2. Add inbound NAT rule
+
+Panel hiện cảnh báo đỏ: **Inbound NAT rule v1 sẽ bị ngừng ngày 30/09/2027**, nên tạo bằng **v2** (chọn *Type = Backend pool*).
+
+| Ô | Ý nghĩa |
+| --- | --- |
+| **Name** | Tên rule, ví dụ `nat-ssh` |
+| **Type** | **Azure virtual machine**: kiểu **v1**, một rule trỏ tới **một VM** và một cổng. **Backend pool**: kiểu **v2**, một rule áp dụng cho **cả pool**, mỗi VM được cấp một cổng frontend khác nhau. Khi chọn *Backend pool*, các ô bên dưới đổi thành khoảng cổng frontend bắt đầu và số instance tối đa |
+| **Target virtual machine** | (Chỉ v1) VM đích. *None* nghĩa là chưa chọn |
+| **Frontend IP address** | Frontend IP của LB để nhận kết nối (bắt buộc có ít nhất một frontend) |
+| **Frontend Port** | Cổng trên frontend, ví dụ `50001`. Mỗi VM dùng **một cổng khác nhau** |
+| **Service Tag** | **Custom** (tự nhập cổng) hoặc chọn sẵn dịch vụ như **SSH**, **RDP**, **HTTP**... để Portal tự điền backend port và protocol |
+| **Backend port** | Cổng trên VM, ví dụ `22` cho SSH |
+| **Protocol** | TCP hoặc UDP |
+| **Enable TCP Reset** | Gửi RST khi hết idle timeout |
+| **Idle timeout (minutes)** | Mặc định 4, tối đa 30. Với SSH nên tăng lên để phiên không bị ngắt |
+| **Enable Floating IP** | Giống rule chia tải; thường bỏ trống |
+
+Ví dụ SSH vào 2 VM bằng một Public IP (v1):
+
+| Rule | Frontend port | Target VM | Backend port |
+| --- | --- | --- | --- |
+| `nat-ssh-vm1` | 50001 | vm1 | 22 |
+| `nat-ssh-vm2` | 50002 | vm2 | 22 |
+
+Khi đó `ssh -p 50001 user@<public-ip>` vào vm1, `ssh -p 50002 user@<public-ip>` vào vm2. Nhớ mở các cổng này (hoặc 22) trong **NSG**.
+
+### Các điểm dễ nhầm
+
+- **Port** (rule chia tải) là cổng **frontend**; **Backend port** là cổng **trên VM**. Hai cổng có thể khác nhau.
+- Rule chia tải **bắt buộc có health probe**; NAT rule thì không.
+- Cùng một frontend IP và cùng cổng/giao thức **không thể** có hai rule trùng nhau (ví dụ rule chia tải TCP 80 và NAT rule TCP 80 trên cùng IP).
+- Rule không tự mở cổng: vẫn cần **NSG** cho phép (80 cho web, 22 cho SSH).
+- Có thể tạo rule sau khi LB đã tạo xong, trong **LB → Settings → Load balancing rules / Inbound NAT rules**.
