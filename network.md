@@ -639,3 +639,143 @@ Khi đó `ssh -p 50001 user@<public-ip>` vào vm1, `ssh -p 50002 user@<public-ip
 - Cùng một frontend IP và cùng cổng/giao thức **không thể** có hai rule trùng nhau (ví dụ rule chia tải TCP 80 và NAT rule TCP 80 trên cùng IP).
 - Rule không tự mở cổng: vẫn cần **NSG** cho phép (80 cho web, 22 cho SSH).
 - Có thể tạo rule sau khi LB đã tạo xong, trong **LB → Settings → Load balancing rules / Inbound NAT rules**.
+
+---
+
+## Ý nghĩa và khi nào nên dùng: Load balancing rule và Inbound NAT rule
+
+### Load balancing rule
+
+**Ý nghĩa:** rule nói với LB rằng *"traffic đến `frontend IP:port` này thì chia cho các VM khỏe trong backend pool, ở `backend port` kia"*. Mỗi kết nối mới được hash để chọn một VM, và health probe loại VM hỏng khỏi danh sách. Client chỉ biết một địa chỉ duy nhất, không biết có bao nhiêu VM phía sau.
+
+**Nên dùng khi:**
+
+| Tình huống | Ví dụ |
+| --- | --- |
+| Nhiều VM chạy **cùng một dịch vụ** và muốn chia tải | 2 web server nginx cùng phục vụ `:80` (bài lab này) |
+| Cần **tự động loại VM hỏng** khỏi luồng traffic | Một VM chết thì client vẫn truy cập được qua VM còn lại |
+| Cần **mở rộng** ngang (thêm VM mà client không đổi địa chỉ) | Thêm VM vào pool khi tải tăng, hoặc dùng VMSS |
+| Tầng nội bộ cần địa chỉ ổn định | Internal LB trước các VM tầng app hoặc DB (SQL Always On dùng thêm Floating IP) |
+| Traffic không phải HTTP | TCP/UDP bất kỳ: MQTT, game server, DNS, syslog |
+| Cần cân bằng **mọi cổng** cùng lúc | Rule **HA Ports** (protocol `All`, port `0`) trước NVA/firewall |
+
+**Không nên dùng khi:**
+- Cần routing theo URL/host, TLS termination, WAF, cookie affinity → dùng **Application Gateway** hoặc **Front Door**.
+- Chỉ có **một VM** và không cần chia tải hay failover → không cần LB.
+- Dịch vụ cần client luôn vào đúng một VM nhất định mà phiên lưu cục bộ → có thể dùng **Session persistence = Client IP**, nhưng tốt hơn là lưu session ngoài VM (Redis, DB).
+
+**Việc cần nhớ khi tạo:**
+1. Phải có **health probe** (bắt buộc), probe phải khớp với cổng mà ứng dụng thật sự lắng nghe.
+2. NSG phải cho phép cổng dịch vụ và `AzureLoadBalancer`.
+3. Port frontend và backend port có thể khác nhau (ví dụ 80 → 8080).
+4. Một frontend IP + port + protocol chỉ dùng cho **một** rule.
+
+### Inbound NAT rule
+
+**Ý nghĩa:** rule *"kết nối đến `frontend IP:port riêng` thì chuyển thẳng đến **một VM cụ thể** ở `backend port`"*. Không chia tải, không dùng health probe. Mỗi VM có một cổng frontend riêng nên bạn chọn được chính xác VM nào muốn vào.
+
+**Nên dùng khi:**
+
+| Tình huống | Ví dụ |
+| --- | --- |
+| Cần **vào từng VM riêng lẻ** qua một IP chung của LB | `:50001 → vm1:22`, `:50002 → vm2:22` để SSH |
+| VM **không có Public IP** nhưng cần quản trị tạm thời | Lab, test nhanh, tránh trả thêm tiền cho Public IP từng VM hoặc Bastion |
+| Cần tới **một VM cụ thể** để debug trong khi vẫn dùng LB cho traffic chính | Xem log, tắt nginx trên một VM để thử failover |
+| Dùng VMSS và cần vào từng instance | Chọn **v2 (Backend pool)** để Portal tự cấp cổng cho mỗi instance |
+| Truy cập dịch vụ quản trị của một VM | RDP `3389` trên Windows |
+
+**Không nên dùng khi:**
+- **Môi trường thật** (production): mở SSH/RDP ra Internet qua NAT rule là rủi ro lớn (bị dò mật khẩu). Dùng **Azure Bastion** hoặc **Just-In-Time VM access**, hoặc chỉ cho phép IP nguồn của bạn trong NSG.
+- Cần **chia tải** → dùng load balancing rule.
+- Chỉ cần tắt/bật dịch vụ trên VM → dùng **Run command** (Portal hoặc `az vm run-command invoke`), không cần mở cổng nào.
+- Bài lab chỉ yêu cầu "2 web server + cân bằng tải + health probe": **không cần** NAT rule.
+
+**Việc cần nhớ khi tạo:**
+1. Chọn **Type = Backend pool (v2)** vì v1 sẽ bị ngừng ngày 30/09/2027.
+2. Mỗi VM dùng **cổng frontend khác nhau**; cổng này không được trùng với rule chia tải trên cùng frontend IP.
+3. NSG vẫn phải cho phép cổng đó (và nên giới hạn **source IP** là IP của bạn).
+4. Với SSH, nên tăng **Idle timeout** để phiên không bị ngắt sau 4 phút.
+5. Xong lab nên **xoá rule** hoặc xoá cả resource group.
+
+### So sánh nhanh để chọn
+
+| Câu hỏi | Load balancing rule | Inbound NAT rule |
+| --- | --- | --- |
+| Muốn chia traffic cho **nhiều VM**? | Có | Không |
+| Muốn vào **đúng một VM** cụ thể? | Không (hash chọn VM) | Có |
+| Cần health probe? | Có | Không |
+| Dùng cho người dùng cuối? | Có | Không, thường là quản trị viên |
+| Có rủi ro bảo mật nếu mở cho Internet? | Thấp (chỉ cổng dịch vụ) | **Cao** nếu mở SSH/RDP |
+| Bài lab LB hai web server | **Bắt buộc** | Không cần |
+
+---
+
+## Outbound rule (tab Outbound rules → Add an outbound rule)
+
+### Ý nghĩa
+
+- Outbound rule quy định **traffic từ VM trong backend pool đi ra Internet** dùng **Public IP nào** của LB và được cấp **bao nhiêu cổng SNAT**.
+- Nó **không** liên quan đến traffic đi vào. Traffic vào do *load-balancing rule* và *inbound NAT rule* xử lý.
+- Khi đi ra, địa chỉ nguồn (IP private của VM) bị đổi thành Public IP của LB bằng **SNAT**, mỗi kết nối ra dùng một cặp (IP, cổng) SNAT. Cổng SNAT là tài nguyên **hữu hạn**: mỗi Public IP có khoảng 64.000 cổng, dùng chung cho cả pool.
+
+### Có tự động áp dụng cho 2 VM không?
+
+**Không tự động.** Có hai điều kiện:
+
+1. **Phải tạo outbound rule** (hoặc có cách outbound khác như NAT Gateway). Tạo LB xong mà không tạo rule này thì VM **không ra Internet qua LB**, và `apt update`/`apt install nginx` có thể treo.
+2. Outbound rule áp dụng cho **cả backend pool**, không chọn từng VM. Nên khi đã chọn *Backend pool* trong rule, mọi VM nằm trong pool đó (hiện tại và sau này) sẽ dùng rule. Hai VM nginx cùng nằm trong một pool nên cùng áp dụng.
+
+Điều kiện để rule có hiệu lực với một VM (theo chú thích trên panel):
+
+| Điều kiện | Giải thích |
+| --- | --- |
+| VM phải **nằm trong backend pool** của rule | Chưa gắn NIC vào pool thì chưa có tác dụng |
+| Chỉ áp dụng cho **primary IP configuration** của NIC | IP configuration phụ không dùng được |
+| VM **không có Public IP riêng** (instance-level public IP) | Nếu VM có Public IP của chính nó thì nó đi ra bằng IP đó, **bỏ qua** outbound rule |
+| Subnet **không có NAT Gateway** | NAT Gateway có độ ưu tiên cao hơn outbound rule của LB |
+
+Thứ tự ưu tiên khi nhiều cách cùng tồn tại: **NAT Gateway → Public IP trên VM → outbound rule/LB rule của LB → default outbound access**.
+
+### Liên hệ với ô "Outbound SNAT" trong Load balancing rule
+
+- Trong rule chia tải, ô *Outbound source network address translation (SNAT)* có 2 lựa chọn: **dùng outbound rules (khuyến nghị)** hoặc **default port allocation**.
+- Nếu chọn *dùng outbound rules* thì phải **tự tạo outbound rule** ở tab này, nếu không VM không ra Internet qua LB.
+- Hai cách này **loại trừ nhau** trên cùng một frontend IP: không dùng đồng thời SNAT mặc định của rule chia tải và outbound rule cho cùng frontend.
+- Bạn có thể dùng **cùng một Public IP** cho cả inbound (rule chia tải) và outbound (outbound rule).
+
+### Các ô trên panel
+
+| Ô | Ý nghĩa | Gợi ý cho lab |
+| --- | --- | --- |
+| **Name** | Tên rule | `outbound-web` |
+| **IP version** | IPv4 hoặc IPv6 | IPv4 |
+| **Frontend IP address** | Public IP dùng làm địa chỉ nguồn khi đi ra. **Chọn một hoặc nhiều** để có thêm cổng SNAT. Chỉ **Public IP** mới dùng được, không dùng frontend của Internal LB. Báo *Select at least one frontend* nghĩa là chưa chọn | Public IP của LB |
+| **Protocol** | **All**, TCP hoặc UDP | All |
+| **Idle timeout (minutes)** | Thời gian giữ kết nối ra khi không có dữ liệu. Mặc định 4, tăng được (tối đa 120 phút) | 4 |
+| **Enable TCP Reset** | Gửi RST khi hết idle timeout, để hai phía biết kết nối đã đóng | Tuỳ chọn |
+| **Backend pool** | Nhóm VM được áp dụng rule | Pool chứa 2 VM nginx |
+| **Enable default port allocation (not recommended)** | Để Azure tự cấp số cổng mặc định, ít cổng nên dễ cạn. Khi tick thì các ô cấp phát tay bên dưới bị khoá | Bỏ trống |
+| **Choose by** | Cách tự định số cổng SNAT: theo **Allocated outbound ports (per instance)** (số cổng cho mỗi VM), hoặc theo **Maximum number of backend instances** (số VM tối đa, Azure tự chia) | Theo ports per instance |
+| **Available frontend ports** | Tổng số cổng SNAT có sẵn = số frontend IP × khoảng 64.000. Hiện **0** khi chưa chọn frontend IP | Tự cập nhật |
+| **Allocated outbound ports (per instance)** | Số cổng cấp cho mỗi VM (bội số của 8). Tổng không được vượt *Available frontend ports* | Ví dụ 1000 |
+| **Maximum number of backend instances** | Số VM tối đa trong pool mà bạn dự kiến, dùng để tính số cổng mỗi VM | 2 |
+
+Ví dụ tính: 1 Public IP ≈ 64.000 cổng. Pool tối đa 2 VM, mỗi VM 1.000 cổng thì dùng 2.000 cổng, còn dư nhiều. Nếu cần chắc chắn không cạn cổng khi mở rộng, đặt *Maximum number of backend instances* đúng với số VM bạn sẽ có.
+
+### Khi nào cần outbound rule
+
+| Tình huống | Làm gì |
+| --- | --- |
+| Lab, VM trong pool cần `apt update`, tải gói, gọi API ngoài | Tạo outbound rule (hoặc NAT Gateway) |
+| VM chỉ nhận traffic vào, không bao giờ gọi ra ngoài | Không bắt buộc, nhưng nên có nếu cần cài đặt hoặc cập nhật |
+| Cần **IP outbound cố định** để đối tác whitelist | Outbound rule với Public IP static, hoặc tốt hơn là NAT Gateway |
+| Nhiều VM, nhiều kết nối ra đồng thời (dễ cạn SNAT) | **NAT Gateway** (khuyến nghị) hoặc thêm nhiều Public IP vào outbound rule |
+| Subnet đã có NAT Gateway | Không cần outbound rule của LB |
+
+> Bài lab 2 nginx: cài nginx bằng `apt` cần outbound. Hoặc tạo outbound rule trong lúc tạo LB, hoặc dùng **cloud-init** nhưng nó vẫn cần outbound để tải gói, hoặc gắn tạm Public IP cho VM, hoặc dùng image đã có nginx.
+
+### Kiểm tra sau khi tạo
+
+- Trên VM: `curl -s ifconfig.me` (hoặc `curl -s https://api.ipify.org`) phải trả về **Public IP của LB** (nếu dùng outbound rule với IP đó).
+- Trên LB, xem metric **SNAT Connection Count**, **Used SNAT Ports** và **Allocated SNAT Ports** để phát hiện cạn cổng.
+- Nếu `curl` ra ngoài bị timeout: kiểm tra rule có nằm đúng backend pool, VM có Public IP riêng gây xung đột không, và NSG có chặn outbound không (mặc định NSG cho phép outbound Internet).
