@@ -984,3 +984,635 @@ Cảnh báo nên đặt: **kết nối SNAT failed tăng** hoặc **dropped pack
 - Cần **Public IP Standard** và **không** dùng chung với tài nguyên Basic.
 - Idle timeout 4 đến 120 phút, **không ICMP**, không lọc FQDN.
 - Có chi phí **theo giờ và theo GB** ngay khi tạo, xong lab nhớ xoá.
+
+---
+
+# Lab: VPN Site-to-Site giữa 2 VNet (vnet-app-1 ↔ vnet-app-2)
+
+> Hướng dẫn thao tác trên **Azure Portal (GUI)**. Tên menu và thứ tự ô trên Portal có thể thay đổi nhẹ theo thời gian, nhưng các giá trị cần điền thì giữ nguyên. Tôi viết từ kiến thức sẵn có, chưa chạy thử trên subscription của bạn.
+
+## 0. Tổng quan
+
+### Mục tiêu
+
+1. Nối 2 VNet bằng **VPN Site-to-Site (IPsec/IKEv2)**, mỗi bên là một **VPN Gateway**. Mỗi VNet đóng vai một "site" của bên kia.
+2. Đặt 1 VM Linux trong mỗi VNet.
+3. Dùng **NSG** để áp dụng chính sách:
+   - **app-1 → app-2:** chỉ được **SSH (TCP 22)**.
+   - **app-2 → app-1:** chỉ được **HTTPS (TCP 443)** vào nginx.
+   - Mọi thứ khác giữa hai VM đều bị chặn.
+
+### Sơ đồ
+
+```
+          vnet-app-1 (192.168.100.0/24)                         vnet-app-2 (192.168.200.0/24)
+ ┌────────────────────────────────────────┐          ┌────────────────────────────────────────┐
+ │ snet-app 192.168.100.0/25              │          │ snet-app 192.168.200.0/25              │
+ │   vm-app-1  192.168.100.4  (nginx 443) │          │   vm-app-2  192.168.200.4              │
+ │   NSG: nsg-app-1                       │          │   NSG: nsg-app-2                       │
+ │ GatewaySubnet 192.168.100.224/27       │          │ GatewaySubnet 192.168.200.224/27       │
+ │   vgw-app-1 (Public IP A) ═════════ IPsec/IKEv2 (S2S) ═════════ vgw-app-2 (Public IP B)   │
+ └────────────────────────────────────────┘          └────────────────────────────────────────┘
+   lng-app-2 = "site" 192.168.200.0/24 @ IP B           lng-app-1 = "site" 192.168.100.0/24 @ IP A
+```
+
+### Bảng quy hoạch (điền sẵn, dùng nhất quán xuyên suốt)
+
+| Thành phần | vnet-app-1 | vnet-app-2 |
+| --- | --- | --- |
+| Address space | `192.168.100.0/24` | `192.168.200.0/24` |
+| Subnet workload `snet-app` | `192.168.100.0/25` | `192.168.200.0/25` |
+| **GatewaySubnet** (tên bắt buộc) | `192.168.100.224/27` | `192.168.200.224/27` |
+| VPN Gateway | `vgw-app-1` | `vgw-app-2` |
+| Public IP của gateway | `pip-vgw-app-1` | `pip-vgw-app-2` |
+| Local network gateway (đại diện cho bên kia) | `lng-app-2` | `lng-app-1` |
+| Connection | `cn-app1-to-app2` | `cn-app2-to-app1` |
+| VM | `vm-app-1` (`192.168.100.4`, có Public IP để SSH từ ngoài) | `vm-app-2` (`192.168.200.4`, **không** Public IP) |
+| NSG gắn vào `snet-app` | `nsg-app-1` | `nsg-app-2` |
+| Resource group | `rg-vpn-lab` (dùng chung) | |
+
+> Hai address space **không được trùng nhau** và cũng không được trùng với mạng ở phía bên kia (ví dụ mạng nhà bạn). `192.168.100.0/24` và `192.168.200.0/24` hợp lệ.
+
+### Chi phí (tham khảo, đối chiếu trang giá Azure)
+
+| Khoản | Mức tham khảo |
+| --- | --- |
+| VPN Gateway `VpnGw1` / `VpnGw1AZ` | khoảng $0.19 đến $0.27/giờ **mỗi gateway** (khoảng $140 đến $200/tháng) |
+| Public IP Standard | khoảng $0.005/giờ mỗi IP (có 3 IP: 2 gateway + 1 VM) |
+| 2 VM nhỏ | vài cent/giờ |
+| Dữ liệu đi qua VPN | tính phí egress giữa các VNet theo GB |
+
+- **2 gateway tính tiền liên tục ngay từ khi tạo**, cả khi không có traffic. Làm lab 3 đến 4 giờ khoảng **$2 đến $3**. **Để quên một tháng có thể mất $300 hoặc hơn.**
+- **Xong lab phải xoá cả resource group `rg-vpn-lab`** (xoá gateway mất 10 đến 20 phút).
+- Gateway mất **30 đến 45 phút** để tạo. Tận dụng thời gian chờ để tạo VM và NSG (xem thứ tự bên dưới).
+
+### Thứ tự làm (tối ưu thời gian chờ)
+
+```
+1. Resource group
+2. VNet 1 + VNet 2 (kèm GatewaySubnet)
+3. Tạo VPN Gateway 1 và 2 (làm song song, 2 tab trình duyệt) ──► chờ 30–45 phút
+   │   trong lúc chờ:
+   ├── 4. Tạo VM 1 và VM 2
+   ├── 5. Tạo NSG 1 và NSG 2, thêm rule, gắn vào subnet
+   └── 6. Cài nginx + HTTPS trên vm-app-1
+7. Lấy Public IP của 2 gateway
+8. Tạo Local network gateway (2 cái)
+9. Tạo Connection (2 chiều, cùng shared key)
+10. Kiểm tra: tunnel Connected → test SSH và HTTPS → test các luồng bị chặn
+11. Dọn dẹp: xoá resource group
+```
+
+### Chọn region
+
+- Chọn **một region cho cả hai VNet** (đơn giản, tránh phí egress liên region). Ví dụ **Southeast Asia** hoặc **Indonesia Central**.
+- Nếu Portal báo SKU gateway không khả dụng ở region đó, hãy chọn region khác (SKU `AZ` cần region có Availability Zones).
+
+---
+
+## 1. Tạo Resource group
+
+1. Portal → tìm **Resource groups** → **Create**.
+2. Điền:
+
+| Ô | Giá trị |
+| --- | --- |
+| Subscription | Subscription lab của bạn (kiểm tra kỹ đúng subscription) |
+| Resource group | `rg-vpn-lab` |
+| Region | Region đã chọn |
+
+3. **Review + create → Create**.
+
+---
+
+## 2. Tạo VNet và GatewaySubnet
+
+### 2.1. Tạo `vnet-app-1`
+
+1. Portal → **Virtual networks** → **Create**.
+2. Tab **Basics**:
+
+| Ô | Giá trị |
+| --- | --- |
+| Resource group | `rg-vpn-lab` |
+| Virtual network name | `vnet-app-1` |
+| Region | Region đã chọn |
+
+3. Tab **Security**: để mặc định (không bật Bastion, Firewall, DDoS).
+4. Tab **IP addresses**:
+   - Xoá address space mặc định (thường là `10.0.0.0/16`) và subnet `default`.
+   - **Add an IPv4 address space**: `192.168.100.0/24`.
+   - **+ Add a subnet** (subnet workload):
+
+| Ô | Giá trị |
+| --- | --- |
+| Subnet purpose | **Default** |
+| Name | `snet-app` |
+| Starting address | `192.168.100.0` |
+| Size | `/25` (128 địa chỉ) |
+
+   - **+ Add a subnet** lần nữa (subnet cho gateway):
+
+| Ô | Giá trị |
+| --- | --- |
+| Subnet purpose | **Virtual Network Gateway** |
+| Name | `GatewaySubnet` (Portal tự điền, **không đổi tên**) |
+| Starting address | `192.168.100.224` |
+| Size | `/27` |
+
+5. **Review + create → Create**.
+
+> **Vì sao GatewaySubnet là /27:** Microsoft khuyến nghị `/27` hoặc lớn hơn để gateway có đủ địa chỉ và hỗ trợ cấu hình mở rộng sau này. Tên phải đúng `GatewaySubnet`. **Không gắn NSG và route table lên GatewaySubnet.**
+>
+> `snet-app` là `/25` (192.168.100.0 đến .127) và `GatewaySubnet` là `/27` (192.168.100.224 đến .255) **không chồng nhau**.
+>
+> Nếu Portal của bạn không có ô *Subnet purpose*, tạo subnet thường rồi **đặt tên đúng `GatewaySubnet`**.
+
+### 2.2. Tạo `vnet-app-2`
+
+Làm lại y hệt, đổi:
+
+| Ô | Giá trị |
+| --- | --- |
+| Virtual network name | `vnet-app-2` |
+| Address space | `192.168.200.0/24` |
+| `snet-app` | `192.168.200.0/25` |
+| `GatewaySubnet` | `192.168.200.224/27` |
+
+---
+
+## 3. Tạo VPN Gateway (làm song song cho cả 2 VNet)
+
+> Bước này **chạy ngầm 30 đến 45 phút**. Mở 2 tab trình duyệt, tạo `vgw-app-1` và `vgw-app-2` cùng lúc, rồi qua phần 4 làm tiếp.
+
+### 3.1. Tạo `vgw-app-1`
+
+1. Portal → **Virtual network gateways** → **Create**.
+2. Tab **Basics**:
+
+| Ô | Giá trị | Giải thích |
+| --- | --- | --- |
+| Subscription / Resource group | `rg-vpn-lab` | |
+| Name | `vgw-app-1` | |
+| Region | **Cùng region với `vnet-app-1`** | Gateway phải cùng region với VNet, ô VNet chỉ liệt kê VNet đúng region |
+| Gateway type | **VPN** | Không chọn ExpressRoute |
+| SKU | **VpnGw1AZ** (hoặc **VpnGw1** nếu region không có zone) | **Không chọn Basic** (không hỗ trợ IKEv2 đầy đủ và đang bị loại bỏ) |
+| Generation | **Generation1** | |
+| Virtual network | `vnet-app-1` | Phải có `GatewaySubnet` |
+| Gateway subnet address range | Tự hiện `192.168.100.224/27` | Nếu thấy cảnh báo, kiểm tra tên `GatewaySubnet` |
+| Public IP address type | **Standard** | |
+| Public IP address | **Create new** → `pip-vgw-app-1` | |
+| Enable active-active mode | **Disabled** | Lab không cần |
+| Configure BGP | **Disabled** | Dùng route tĩnh qua LNG |
+
+3. **Review + create → Create**.
+
+### 3.2. Tạo `vgw-app-2`
+
+Làm lại y hệt: Name `vgw-app-2`, VNet `vnet-app-2`, Public IP `pip-vgw-app-2`, **cùng SKU và Generation** với gateway 1.
+
+> Hai gateway phải **cùng loại (VPN)** và nên dùng **cùng SKU**. Nếu SKU khác nhau, kết nối vẫn lên nhưng băng thông bị giới hạn theo SKU thấp hơn.
+
+---
+
+## 4. Tạo 2 VM Linux (trong lúc chờ gateway)
+
+### 4.1. `vm-app-1` (có Public IP để SSH từ máy bạn)
+
+1. Portal → **Virtual machines → Create → Azure virtual machine**.
+2. Tab **Basics**:
+
+| Ô | Giá trị |
+| --- | --- |
+| Resource group | `rg-vpn-lab` |
+| Virtual machine name | `vm-app-1` |
+| Region | Cùng region với `vnet-app-1` |
+| Availability options | No infrastructure redundancy required |
+| Image | **Ubuntu Server 24.04 LTS** |
+| Size | Loại nhỏ rẻ nhất có sẵn (B1s, B2ats v2...) |
+| Authentication type | **Password** (đơn giản cho lab) hoặc SSH public key |
+| Username | `azureuser` |
+| Password | Mật khẩu mạnh, **tự đặt và tự lưu**, đừng dán vào chat |
+| Public inbound ports | **None** (NSG sẽ quản lý ở phần 5) |
+
+3. Tab **Networking**:
+
+| Ô | Giá trị |
+| --- | --- |
+| Virtual network | `vnet-app-1` |
+| Subnet | `snet-app (192.168.100.0/25)` |
+| Public IP | **Create new** → `pip-vm-app-1` (SKU Standard) |
+| NIC network security group | **None** (ta gắn NSG vào subnet) |
+| Delete public IP and NIC when VM is deleted | Tích |
+
+4. Các tab còn lại giữ mặc định → **Review + create → Create**.
+
+### 4.2. `vm-app-2` (không Public IP)
+
+Làm tương tự, đổi:
+
+| Ô | Giá trị |
+| --- | --- |
+| Virtual machine name | `vm-app-2` |
+| Virtual network | `vnet-app-2` |
+| Subnet | `snet-app (192.168.200.0/25)` |
+| **Public IP** | **None** |
+| NIC network security group | None |
+
+> Cố tình **không cấp Public IP** cho `vm-app-2`: bạn chỉ vào được nó **từ `vm-app-1` qua đường VPN**. Đó cũng chính là bài kiểm tra "app-1 ssh đến app-2".
+
+### 4.3. Đặt IP private cố định (static) cho cả hai VM
+
+NSG sẽ dùng IP cụ thể, nên cần cố định để IP không đổi.
+
+1. VM → **Networking → Network settings** → bấm vào tên **Network interface**.
+2. **Settings → IP configurations** → bấm `ipconfig1`.
+3. **Assignment: Static**, giữ nguyên IP đang có (thường `192.168.100.4` và `192.168.200.4`) → **Save**.
+
+Ghi lại IP thật của hai VM. Phần dưới dùng `192.168.100.4` (app-1) và `192.168.200.4` (app-2). **Nếu IP của bạn khác thì thay vào đúng chỗ.**
+
+---
+
+## 5. Tạo NSG và rule (trong lúc chờ gateway)
+
+### 5.1. Vì sao phải có rule Deny rõ ràng
+
+Mỗi NSG có sẵn các rule mặc định **không xoá được**:
+
+| Rule mặc định | Priority | Ảnh hưởng |
+| --- | --- | --- |
+| `AllowVnetInBound` | 65000 | Cho **mọi traffic vào** từ service tag `VirtualNetwork` |
+| `AllowVnetOutBound` | 65000 | Cho **mọi traffic ra** tới `VirtualNetwork` |
+| `AllowInternetOutBound` | 65001 | Cho ra Internet |
+| `DenyAllInBound` / `DenyAllOutBound` | 65500 | Chặn phần còn lại |
+
+> **Điểm dễ sai nhất của bài này:** service tag `VirtualNetwork` **bao gồm cả address space của mạng được nối qua VPN gateway** (tức là `192.168.200.0/24` khi nhìn từ vnet-app-1). Nghĩa là **nếu bạn chỉ thêm rule Allow thì hai VM vẫn nói chuyện được mọi cổng**, vì rule mặc định 65000 đã cho phép. Phải thêm **rule Deny có priority nhỏ hơn 65000** (ví dụ 4000 hoặc 4096) để chặn phần còn lại.
+
+NSG đánh giá theo **priority từ nhỏ đến lớn**, gặp rule khớp đầu tiên thì dừng. NSG là **stateful**: cho phép chiều đi thì gói trả lời tự được cho phép, không cần rule cho chiều về.
+
+### 5.2. Chính sách cần đạt
+
+| Luồng | Cho phép? | Rule thực hiện |
+| --- | --- | --- |
+| app-1 → app-2, **TCP 22** | **Có** | `nsg-app-1` outbound Allow + `nsg-app-2` inbound Allow |
+| app-2 → app-1, **TCP 443** | **Có** | `nsg-app-2` outbound Allow + `nsg-app-1` inbound Allow |
+| app-1 → app-2, cổng khác (kể cả ping) | Không | Deny outbound ở app-1 và Deny inbound ở app-2 |
+| app-2 → app-1, cổng khác (kể cả SSH, HTTP 80, ping) | Không | Deny outbound ở app-2 và Deny inbound ở app-1 |
+| Máy bạn → `vm-app-1` SSH | Có (chỉ IP của bạn) | `nsg-app-1` inbound Allow SSH từ IP của bạn |
+
+Trước khi tạo rule, xem IP public của máy bạn:
+
+```powershell
+curl.exe -s ifconfig.me
+```
+
+### 5.3. Tạo `nsg-app-1`
+
+1. Portal → **Network security groups → Create**.
+2. Resource group `rg-vpn-lab`, Name `nsg-app-1`, Region cùng region `vnet-app-1` → **Review + create → Create**.
+3. Mở `nsg-app-1` → **Settings → Inbound security rules → + Add** để thêm lần lượt:
+
+**Inbound rules của `nsg-app-1`:**
+
+| Priority | Name | Source | Source IP / CIDR | Source port | Destination | Dest IP | Service | Dest port | Protocol | Action |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **100** | `Allow-SSH-From-Admin` | IP Addresses | `<IP-public-của-bạn>/32` | `*` | IP Addresses | `192.168.100.4` | Custom | `22` | TCP | **Allow** |
+| **110** | `Allow-HTTPS-From-App2` | IP Addresses | `192.168.200.4/32` | `*` | IP Addresses | `192.168.100.4` | Custom | `443` | TCP | **Allow** |
+| **4096** | `Deny-All-Inbound` | Any | | `*` | Any | | Custom | `*` | Any | **Deny** |
+
+4. **Settings → Outbound security rules → + Add:**
+
+**Outbound rules của `nsg-app-1`:**
+
+| Priority | Name | Source | Source IP | Source port | Destination | Dest IP | Service | Dest port | Protocol | Action |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **100** | `Allow-SSH-To-App2` | IP Addresses | `192.168.100.4/32` | `*` | IP Addresses | `192.168.200.4/32` | Custom | `22` | TCP | **Allow** |
+| **4000** | `Deny-To-App2-Subnet` | Any | | `*` | IP Addresses | `192.168.200.0/24` | Custom | `*` | Any | **Deny** |
+
+> Outbound **không** đặt Deny-All, vì `vm-app-1` cần ra Internet để `apt install nginx` (qua rule mặc định `AllowInternetOutBound`). Chỉ chặn riêng hướng sang `192.168.200.0/24`.
+
+5. **Settings → Subnets → + Associate**: Virtual network `vnet-app-1`, Subnet `snet-app` → **OK**.
+
+> **Không** gắn NSG này vào `GatewaySubnet`.
+
+### 5.4. Tạo `nsg-app-2`
+
+Tạo `nsg-app-2` (region `vnet-app-2`) và thêm rule:
+
+**Inbound rules của `nsg-app-2`:**
+
+| Priority | Name | Source | Source IP / CIDR | Source port | Destination | Dest IP | Service | Dest port | Protocol | Action |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **100** | `Allow-SSH-From-App1` | IP Addresses | `192.168.100.4/32` | `*` | IP Addresses | `192.168.200.4` | Custom | `22` | TCP | **Allow** |
+| **4096** | `Deny-All-Inbound` | Any | | `*` | Any | | Custom | `*` | Any | **Deny** |
+
+**Outbound rules của `nsg-app-2`:**
+
+| Priority | Name | Source | Source IP | Source port | Destination | Dest IP | Service | Dest port | Protocol | Action |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **100** | `Allow-HTTPS-To-App1` | IP Addresses | `192.168.200.4/32` | `*` | IP Addresses | `192.168.100.4/32` | Custom | `443` | TCP | **Allow** |
+| **4000** | `Deny-To-App1-Subnet` | Any | | `*` | IP Addresses | `192.168.100.0/24` | Custom | `*` | Any | **Deny** |
+
+Gắn vào subnet: **Settings → Subnets → + Associate** → `vnet-app-2` / `snet-app`.
+
+### 5.5. Tóm tắt ma trận cuối cùng
+
+| Từ → Đến | Cổng | Kết quả | Lý do |
+| --- | --- | --- | --- |
+| Máy bạn → vm-app-1 | 22 | **Cho phép** | `nsg-app-1` in-100 |
+| vm-app-1 → vm-app-2 | 22 | **Cho phép** | app-1 out-100 + app-2 in-100 |
+| vm-app-1 → vm-app-2 | 443, 80, ping, ... | Chặn | app-1 out-4000 (và app-2 in-4096) |
+| vm-app-2 → vm-app-1 | 443 | **Cho phép** | app-2 out-100 + app-1 in-110 |
+| vm-app-2 → vm-app-1 | 22, 80, ping, ... | Chặn | app-2 out-4000 (và app-1 in-4096) |
+| Máy bạn → vm-app-2 | bất kỳ | Chặn | Không có Public IP, và in-4096 |
+
+---
+
+## 6. Cài nginx với HTTPS trên `vm-app-1`
+
+1. SSH vào `vm-app-1` từ máy bạn (lấy `pip-vm-app-1` ở Overview của VM):
+
+```powershell
+ssh azureuser@<pip-vm-app-1>
+```
+
+2. Cài nginx và tạo chứng chỉ tự ký (self-signed):
+
+```bash
+sudo apt update
+sudo apt install -y nginx
+
+sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+  -keyout /etc/ssl/private/nginx-selfsigned.key \
+  -out /etc/ssl/certs/nginx-selfsigned.crt \
+  -subj "/CN=vm-app-1"
+```
+
+3. Cấu hình nginx nghe cổng 443:
+
+```bash
+sudo tee /etc/nginx/conf.d/https.conf > /dev/null <<'NGINX'
+server {
+    listen 443 ssl;
+    server_name _;
+    ssl_certificate     /etc/ssl/certs/nginx-selfsigned.crt;
+    ssl_certificate_key /etc/ssl/private/nginx-selfsigned.key;
+    root /var/www/html;
+    index index.html;
+}
+NGINX
+
+echo "Hello from vm-app-1 over HTTPS" | sudo tee /var/www/html/index.html
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+4. Kiểm tra tại chỗ:
+
+```bash
+curl -k -s https://localhost
+sudo ss -tlnp | grep -E ':(80|443)\b'
+```
+
+Kết quả phải in `Hello from vm-app-1 over HTTPS` và thấy nginx nghe cả 80 và 443.
+
+> Nginx **vẫn nghe cổng 80**, nhưng NSG chỉ cho 443 từ app-2. Việc app-2 gọi HTTP 80 bị timeout ở phần kiểm tra sẽ chứng minh rule NSG hoạt động, chứ không phải nginx từ chối.
+>
+> Ubuntu image của Azure mặc định không bật `ufw`, nên firewall trong hệ điều hành không chặn. Nếu bạn đã bật, nhớ `sudo ufw allow 443/tcp`.
+
+---
+
+## 7. Lấy Public IP của hai gateway
+
+Khi cả hai gateway **Provisioning state = Succeeded** (đợi 30 đến 45 phút):
+
+1. Mở `vgw-app-1` → **Overview** → ghi **Public IP address** (gọi là **IP A**).
+2. Mở `vgw-app-2` → **Overview** → ghi **Public IP address** (gọi là **IP B**).
+
+(Có thể xem ở **Public IP addresses** → `pip-vgw-app-1` / `pip-vgw-app-2`.)
+
+---
+
+## 8. Tạo 2 Local network gateway (LNG)
+
+**LNG = "bản mô tả của site bên kia"**: nó cho gateway biết đầu bên kia có Public IP nào và phía sau nó có dải mạng nào.
+
+### 8.1. `lng-app-2` (đại diện cho vnet-app-2, dùng trong kết nối của vgw-app-1)
+
+1. Portal → **Local network gateways → Create**.
+
+| Ô | Giá trị |
+| --- | --- |
+| Resource group | `rg-vpn-lab` |
+| Region | Cùng region với `vgw-app-1` |
+| Name | `lng-app-2` |
+| Endpoint | **IP address** |
+| IP address | **IP B** (Public IP của `vgw-app-2`) |
+| Address Space(s) | `192.168.200.0/24` |
+| Configure BGP settings | Không tích |
+
+2. **Review + create → Create**.
+
+### 8.2. `lng-app-1` (đại diện cho vnet-app-1, dùng trong kết nối của vgw-app-2)
+
+| Ô | Giá trị |
+| --- | --- |
+| Name | `lng-app-1` |
+| Endpoint | IP address |
+| IP address | **IP A** (Public IP của `vgw-app-1`) |
+| Address Space(s) | `192.168.100.0/24` |
+
+> Hai điểm dễ nhầm: LNG mang **IP và dải mạng của bên kia**, không phải của chính VNet đó. Nhập sai IP hoặc address space là nguyên nhân phổ biến nhất khiến tunnel không lên.
+
+---
+
+## 9. Tạo 2 Connection (cùng Shared key)
+
+### 9.1. Tạo shared key (PSK)
+
+Tạo một chuỗi ngẫu nhiên dài khoảng 32 ký tự, **lưu riêng ở nơi an toàn**, không ghi vào file trong repo và không dán lên chat:
+
+```powershell
+-join ((48..57 + 65..90 + 97..122) | Get-Random -Count 32 | ForEach-Object { [char]$_ })
+```
+
+> **Cả hai connection phải dùng đúng cùng một key.** Sai một ký tự là tunnel không lên.
+
+### 9.2. Connection 1: `cn-app1-to-app2`
+
+1. Mở `vgw-app-1` → **Settings → Connections → + Add**.
+
+| Ô | Giá trị |
+| --- | --- |
+| Connection type | **Site-to-site (IPsec)** |
+| Name | `cn-app1-to-app2` |
+| Region | Cùng region với `vgw-app-1` |
+| Virtual network gateway | `vgw-app-1` |
+| Local network gateway | `lng-app-2` |
+| Shared key (PSK) | Chuỗi bạn vừa tạo |
+| IKE Protocol | **IKEv2** |
+| Use Azure Private IP Address | Không tích |
+| Enable BGP | Không tích |
+| IPsec / IKE policy | **Default** |
+| Use policy based traffic selector | **Disable** |
+| DPD timeout (seconds) | `45` |
+| Connection Mode | **Default** |
+
+2. **Review + create → Create**.
+
+### 9.3. Connection 2: `cn-app2-to-app1`
+
+1. Mở `vgw-app-2` → **Connections → + Add**.
+
+| Ô | Giá trị |
+| --- | --- |
+| Connection type | **Site-to-site (IPsec)** |
+| Name | `cn-app2-to-app1` |
+| Virtual network gateway | `vgw-app-2` |
+| Local network gateway | `lng-app-1` |
+| Shared key (PSK) | **Đúng key ở connection 1** |
+| IKE Protocol | **IKEv2** |
+| Các ô còn lại | Giống connection 1 |
+
+2. **Review + create → Create**.
+
+---
+
+## 10. Kiểm tra tunnel
+
+### 10.1. Trạng thái tunnel
+
+1. Mở **Connections** của `vgw-app-1` → bấm `cn-app1-to-app2` → **Overview**.
+2. **Status** phải là **Connected** (có thể mất 1 đến 3 phút, bấm **Refresh**). Làm tương tự với `cn-app2-to-app1`.
+3. Xem **Data in / Data out** có số liệu tăng khi bạn gửi traffic.
+
+### 10.2. Kiểm tra route trên VM
+
+VM → **Networking → Network settings** → NIC → **Help → Effective routes**. Phải có route:
+
+| Address prefix | Next hop type |
+| --- | --- |
+| `192.168.200.0/24` (trên vm-app-1) | **Virtual network gateway** |
+| `192.168.100.0/24` (trên vm-app-2) | **Virtual network gateway** |
+
+### 10.3. Kiểm tra chính sách NSG
+
+**Test A: app-1 SSH sang app-2 (phải được).** Từ máy bạn SSH vào `vm-app-1`, rồi:
+
+```bash
+ssh azureuser@192.168.200.4
+```
+
+Nhập mật khẩu của `vm-app-2`. Vào được là OK. Bạn đang ở trong `vm-app-2`.
+
+**Test B: app-2 gọi HTTPS vào app-1 (phải được).** Trong phiên SSH tới `vm-app-2`:
+
+```bash
+curl -k -s -m 10 https://192.168.100.4
+curl -k -s -o /dev/null -w "%{http_code}\n" -m 10 https://192.168.100.4
+```
+
+Kết quả: `Hello from vm-app-1 over HTTPS` và mã `200`. (`-k` bỏ qua cảnh báo chứng chỉ tự ký.)
+
+**Test C: các luồng phải bị chặn.** Vẫn trong `vm-app-2`:
+
+```bash
+curl -s -m 5 http://192.168.100.4 ; echo "exit=$?"
+ssh -o ConnectTimeout=5 azureuser@192.168.100.4 ; echo "exit=$?"
+ping -c 3 -W 2 192.168.100.4
+```
+
+Cả ba phải **timeout** (không có phản hồi, `exit` khác 0, ping mất 100% gói).
+
+Thoát về `vm-app-1` (gõ `exit`), rồi thử chiều ngược lại:
+
+```bash
+nc -zv -w 3 192.168.200.4 22      # phải thành công (SSH cho phép)
+nc -zv -w 3 192.168.200.4 443     # phải timeout (bị chặn)
+ping -c 3 -W 2 192.168.200.4      # phải mất 100% gói (ICMP bị chặn)
+```
+
+(Nếu `nc` chưa có, dùng `timeout 3 bash -c '</dev/tcp/192.168.200.4/22' && echo open || echo closed`.)
+
+### 10.4. Bảng kết quả mong đợi
+
+| Test | Từ | Đến | Cổng | Kết quả đúng |
+| --- | --- | --- | --- | --- |
+| 1 | app-1 | app-2 | 22 | **Thành công** |
+| 2 | app-2 | app-1 | 443 | **Thành công** (HTTP 200) |
+| 3 | app-2 | app-1 | 80 | Timeout |
+| 4 | app-2 | app-1 | 22 | Timeout |
+| 5 | app-2 | app-1 | ICMP | Mất gói |
+| 6 | app-1 | app-2 | 443 | Timeout |
+| 7 | app-1 | app-2 | ICMP | Mất gói |
+
+### 10.5. Công cụ chẩn đoán trên Portal
+
+| Công cụ | Dùng để |
+| --- | --- |
+| **Network Watcher → IP flow verify** | Chọn VM, hướng, giao thức, IP và cổng. Cho biết **rule NSG nào** cho phép hoặc chặn |
+| **VM → Networking → Effective security rules** | Xem danh sách rule thực sự áp dụng cho NIC (gộp NSG subnet và NIC) |
+| **Connection → Diagnose and solve problems / VPN troubleshoot** | Kiểm tra tình trạng tunnel |
+| **Network Watcher → Next hop** | Kiểm tra gói đến `192.168.x.x` có đi qua gateway không |
+
+---
+
+## 11. Xử lý sự cố
+
+### Tunnel không lên (Status = *Not connected* hoặc *Connecting*)
+
+| Nguyên nhân thường gặp | Cách kiểm tra |
+| --- | --- |
+| **Shared key khác nhau** giữa 2 connection | Mở từng connection → **Authentication / Shared key**, đặt lại cho giống nhau |
+| **LNG nhập sai IP** (đảo IP A và IP B) | `lng-app-2` phải mang **IP B**, `lng-app-1` mang **IP A** |
+| **LNG sai Address space** | `lng-app-2` = `192.168.200.0/24`, `lng-app-1` = `192.168.100.0/24` |
+| Mới tạo xong connection thứ nhất, **chưa tạo connection thứ hai** | S2S cần **cả hai đầu** cấu hình. Tạo đủ 2 connection |
+| Gateway chưa xong (Updating) | Đợi *Provisioning state = Succeeded* |
+| Hai address space trùng nhau hoặc chồng với LNG | Kiểm tra lại quy hoạch IP |
+| Khác tham số IPsec/IKE hai đầu | Để cả hai **Default**, hoặc đặt cùng policy |
+
+### Tunnel Connected nhưng không ping/SSH được
+
+| Nguyên nhân | Cách xử lý |
+| --- | --- |
+| NSG chưa mở đúng cổng, sai IP nguồn/đích | **IP flow verify** để biết rule nào chặn |
+| IP VM đổi (đang là Dynamic) | Đặt **Static** (bước 4.3), kiểm tra lại IP trong rule |
+| Ping không thông | **Đúng thiết kế**: policy không mở ICMP. Test bằng SSH/curl/nc |
+| SSH sang app-2 bị từ chối | Kiểm tra user, mật khẩu của `vm-app-2` |
+| HTTPS `curl: (7)` / timeout | nginx có nghe 443 không (`sudo ss -tlnp`); NSG in-110 đúng IP |
+| Dùng `curl https://192.168.100.4` báo lỗi chứng chỉ | Thêm `-k` (chứng chỉ tự ký) |
+| Mở được nhiều hơn mong muốn (ví dụ app-2 ssh được vào app-1) | Quên rule **Deny** (4000 hoặc 4096), rule mặc định `AllowVnetInBound` đang cho phép |
+
+### Không SSH vào `vm-app-1` từ máy bạn
+
+- IP public của bạn đã đổi (nhà mạng cấp IP động): sửa lại rule `Allow-SSH-From-Admin`.
+- Chưa gắn `nsg-app-1` vào `snet-app`.
+- Quên Public IP (`pip-vm-app-1`), hoặc VM chưa chạy.
+
+---
+
+## 12. Biến thể và mở rộng
+
+- **VNet-to-VNet:** Azure có sẵn loại kết nối **VNet-to-VNet** (không cần LNG, chọn trực tiếp hai gateway), cấu hình ngắn hơn. Bài này dùng **Site-to-site + LNG** để mô phỏng đúng mô hình nối với mạng on-premises thật: chỉ cần đổi LNG thành IP public của router/firewall tại văn phòng.
+- **Rẻ hơn:** nếu mục tiêu chỉ là nối hai VNet cùng Azure, **VNet peering** rẻ hơn và nhanh hơn rất nhiều, không cần gateway.
+- **Chịu lỗi hơn:** bật **Active-active** (2 gateway instance, 2 Public IP) và BGP, hoặc dùng SKU AZ để chịu lỗi zone.
+- **Quản trị VM an toàn hơn:** thay vì mở SSH ra Internet bằng IP của bạn, dùng **Azure Bastion** hoặc **Just-In-Time access**.
+
+---
+
+## 13. Dọn dẹp (rất quan trọng)
+
+1. Portal → **Resource groups → `rg-vpn-lab` → Delete resource group**.
+2. Gõ tên nhóm để xác nhận → **Delete**. Việc xoá gateway mất khoảng 10 đến 20 phút.
+3. Sau khi xong, kiểm tra **Cost Management** để chắc chắn không còn tài nguyên tính phí (đặc biệt là **VPN Gateway** và **Public IP**).
+
+---
+
+## 14. Tóm tắt nhanh
+
+- S2S VPN cần **2 gateway** (mỗi VNet một cái, trong `GatewaySubnet` /27), **2 Local network gateway** (mô tả site bên kia), **2 Connection** cùng **shared key**.
+- LNG mang **Public IP và address space của bên kia**.
+- Gateway tốn **30 đến 45 phút** để tạo và **tính tiền theo giờ**, xoá cả resource group khi xong.
+- Service tag `VirtualNetwork` **bao gồm cả mạng nối qua VPN**, nên phải thêm rule **Deny** (priority nhỏ hơn 65000) mới thật sự chặn được.
+- Chính sách: **app-1 → app-2 chỉ 22**, **app-2 → app-1 chỉ 443**. Mỗi luồng cần Allow ở **cả outbound của bên gửi lẫn inbound của bên nhận**.
+- NSG là stateful, chỉ cần mở một chiều khởi tạo. Không gắn NSG vào `GatewaySubnet`.
+- Test bằng `ssh`, `curl -k`, `nc`; ICMP bị chặn theo thiết kế.
