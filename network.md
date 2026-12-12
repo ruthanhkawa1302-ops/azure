@@ -1616,3 +1616,334 @@ ping -c 3 -W 2 192.168.200.4      # phải mất 100% gói (ICMP bị chặn)
 - Chính sách: **app-1 → app-2 chỉ 22**, **app-2 → app-1 chỉ 443**. Mỗi luồng cần Allow ở **cả outbound của bên gửi lẫn inbound của bên nhận**.
 - NSG là stateful, chỉ cần mở một chiều khởi tạo. Không gắn NSG vào `GatewaySubnet`.
 - Test bằng `ssh`, `curl -k`, `nc`; ICMP bị chặn theo thiết kế.
+
+---
+
+# Azure Application Gateway
+
+> Phần này tổng hợp từ kiến thức về Azure, không lấy từ slide. Giá, giới hạn và tính năng thay đổi theo thời gian (nhiều tính năng còn ở dạng preview), hãy đối chiếu tài liệu chính thức trước khi dùng cho việc thật.
+
+## Tổng quan
+
+- **Application Gateway (AGW)** là dịch vụ cân bằng tải **Layer 7** (HTTP/HTTPS/WebSocket/HTTP2), hoạt động như một **reverse proxy** trong một region.
+- Khác Load Balancer (pass-through), AGW **kết thúc kết nối của client**, đọc request (URL, host, header, cookie) rồi **mở kết nối mới** tới backend. Vì vậy IP nguồn mà backend thấy là IP private của AGW (trong `snet-agw`), IP client nằm ở header `X-Forwarded-For`.
+- Làm được những việc LB không làm: routing theo URL/host, TLS termination, WAF, cookie affinity, rewrite header/URL, redirect HTTP → HTTPS.
+- Là dịch vụ **regional**. Muốn chạy nhiều region thì đặt **Front Door** hoặc **Traffic Manager** phía trước.
+- Backend không bắt buộc là VM: có thể là **VMSS, IP/FQDN (cả on-premises qua VPN/ExpressRoute), App Service, VM trong VNet đã peering**.
+
+## SKU
+
+| | Standard_v2 | WAF_v2 | v1 (Standard / WAF) |
+| --- | --- | --- | --- |
+| Trạng thái | Dùng cho triển khai mới | Dùng cho triển khai mới | **Đã ngừng hỗ trợ (28/04/2026)**, không dùng |
+| WAF | Không | **Có** | WAF (CRS 3.0/3.1) |
+| Autoscaling | Có (0 đến 125 instance) | Có | Không (cỡ Small/Medium/Large) |
+| Zone redundancy | Có | Có | Không |
+| Public IP | **Standard, Static** | Standard, Static | Basic, dynamic |
+| Rewrite header/URL | Có | Có | Chỉ header (hạn chế) |
+| Key Vault certificate | Có | Có | Không |
+| mTLS (client cert) | Có | Có | Không |
+| Private Link | Có | Có | Không |
+| SLA | 99.95% | 99.95% | 99.95% |
+
+> Thực tế chỉ dùng **v2**. Chỉ chọn Standard_v2 khi không cần WAF (rẻ hơn khoảng một nửa phí cố định).
+
+## Các thành phần
+
+```
+Client ──► Frontend IP ──► Listener ──► Routing rule ──► Backend settings ──► Backend pool
+                              │              │                  ▲
+                         (TLS cert)     (path map)        Health probe
+                                                        (+ WAF policy gắn ở listener/gateway)
+```
+
+### 1. Frontend IP configuration
+
+- **Public**, **Private**, hoặc **cả hai**. Với v2 Public IP phải là **Standard + Static**.
+- Có chế độ **chỉ private** (không có public IP), cần bật tính năng riêng và NSG/route kiểm soát chặt hơn. Đây là tính năng mới, đối chiếu tài liệu trước khi dùng.
+
+### 2. Listener
+
+Lắng nghe trên một cặp **frontend IP + port + protocol**.
+
+| Loại | Ý nghĩa | Ví dụ |
+| --- | --- | --- |
+| **Basic** | Nhận mọi request trên IP/port đó | Một site duy nhất |
+| **Multi-site** | Khớp theo **host name** (hỗ trợ wildcard `*.contoso.com`), nhiều site dùng chung một IP/port | `www.contoso.com` và `shop.contoso.com` trên cùng một AGW |
+
+- Protocol: **HTTP** hoặc **HTTPS** (HTTPS cần certificate để TLS termination). Một số bản mới còn có proxy L4 (TLS/TCP), đang là tính năng mới.
+- Listener HTTPS hỗ trợ **SNI**, chọn **TLS policy** (nên dùng policy có TLS tối thiểu 1.2) và có thể bật **client certificate (mTLS)**.
+- Certificate có thể upload (`.pfx`) hoặc lấy từ **Key Vault** qua **managed identity** (tự cập nhật khi gia hạn).
+
+### 3. Request routing rule
+
+Nối **listener** với **backend**. v2 bắt buộc có **priority** (1 đến 20000, số nhỏ ưu tiên trước).
+
+| Loại rule | Cách hoạt động |
+| --- | --- |
+| **Basic** | Toàn bộ request của listener đi tới **một** backend pool + backend settings |
+| **Path-based** | Dùng **URL path map**: path khác nhau đi tới pool khác nhau, path không khớp đi tới **pool mặc định** |
+| **Redirect** | Trả 301/302/307/308 sang listener khác hoặc URL ngoài (ví dụ HTTP → HTTPS) |
+
+Lưu ý về path-based routing:
+
+- Path dùng wildcard `*`, được xét **theo thứ tự**, khớp cái đầu tiên. Nên đặt path cụ thể trước path tổng quát.
+- `/images/*` khớp `/images/a.png`. Muốn khớp luôn cả `/images` thì dùng `/images*`.
+- Mặc định AGW **giữ nguyên path** khi chuyển tới backend (`/images/a.png` tới backend vẫn là `/images/a.png`). Backend phải có đúng đường dẫn đó, hoặc dùng **URL rewrite** để đổi.
+- Path map chỉ xét **path**, không xét host. Muốn tách theo host thì dùng **multi-site listener**. Có thể kết hợp cả hai (nhiều listener, mỗi listener một path map).
+
+### 4. Backend pool
+
+- Danh sách đích: **NIC của VM/VMSS, IP, FQDN, App Service**.
+- Backend có thể ở VNet khác (đã peering), on-premises (qua VPN/ExpressRoute), hoặc Internet (FQDN công khai).
+- Một AGW có thể có **nhiều pool**, mỗi pool phục vụ một ứng dụng/đường dẫn.
+
+### 5. Backend settings (HTTP settings)
+
+Cách AGW nói chuyện với backend.
+
+| Mục | Ý nghĩa |
+| --- | --- |
+| **Protocol / Port** | HTTP hoặc HTTPS tới backend. HTTPS = **end-to-end TLS**, cần cấu hình certificate gốc (root CA) tin cậy của backend nếu không phải CA công khai |
+| **Cookie-based affinity** | AGW gắn cookie `ApplicationGatewayAffinity`, cùng client luôn về cùng backend |
+| **Connection draining** | Khi gỡ backend, cho các kết nối hiện có thời gian hoàn tất (1 đến 3600 giây) |
+| **Request time-out** | Chờ phản hồi backend tối đa bao lâu, quá hạn trả **504** (mặc định 20 giây khi tạo bằng Portal) |
+| **Override backend path** | Thay path khi gọi backend (ví dụ cắt tiền tố `/api`) |
+| **Host name** | Giữ nguyên host header của client, hoặc **override** (ví dụ chọn từ địa chỉ backend, cần thiết cho App Service) |
+| **Custom probe** | Chọn health probe tuỳ biến |
+
+### 6. Health probe
+
+AGW kiểm tra từng backend, backend **unhealthy** sẽ không nhận request mới.
+
+- **Probe mặc định:** gửi `GET /` tới cổng và protocol của backend settings, host `127.0.0.1`, interval 30 giây, timeout 30 giây, ngưỡng unhealthy 3. Healthy khi mã trả về **200 đến 399**.
+- **Custom probe:** tự chọn host, path (ví dụ `/health`), interval, timeout, ngưỡng, và dải mã chấp nhận (match condition, có thể kiểm tra cả nội dung body).
+- Lỗi thường gặp: backend chỉ phục vụ đúng host name nhất định mà probe gửi `127.0.0.1` nên trả 404/redirect, backend bị đánh dấu unhealthy. Khi đó dùng custom probe với đúng host.
+- Nếu **mọi** backend của pool đều unhealthy, AGW vẫn thử gửi request tới tất cả (fail-open) thay vì từ chối ngay; người dùng thường thấy **502**.
+
+### 7. Rewrite rule set
+
+Sửa request/response khi đi qua AGW (chỉ v2):
+
+- Thêm, sửa, xoá **header** (ví dụ thêm `Strict-Transport-Security`, bỏ header `Server`).
+- **URL rewrite** (path, query string) kèm điều kiện (condition).
+- Dùng được biến (server variable) như `client_ip`, `var_host`, `var_uri_path`.
+
+### 8. Custom error page
+
+Trang lỗi tuỳ biến cho **403** và **502** (HTML lưu ở blob/URL công khai).
+
+## Mạng và subnet
+
+- AGW phải nằm trong **subnet riêng** (`snet-agw`). Không đặt VM hay tài nguyên khác vào đó (chỉ được đặt thêm AGW khác).
+- Kích thước: v2 nên dùng **/24** (đủ cho autoscale tối đa 125 instance). Mỗi instance dùng một IP, thêm IP private frontend nếu có, và Azure giữ 5 IP của subnet.
+- **NSG trên `snet-agw`** (nếu gắn) phải cho phép:
+  - Inbound **TCP 65200-65535** từ service tag `GatewayManager` (v2). Đây là traffic quản lý, thiếu là gateway lỗi.
+  - Inbound từ `AzureLoadBalancer` (health của nền tảng).
+  - Inbound **cổng listener** (80/443) từ client (Internet hoặc nguồn bạn muốn).
+- **NSG trên subnet backend** phải cho phép traffic từ `snet-agw` tới cổng backend, và cho phép cả health probe (cùng nguồn `snet-agw`).
+- **UDR:** v2 yêu cầu đường đi `0.0.0.0/0` ra Internet. Không được trỏ `0.0.0.0/0` sang firewall/NVA trong subnet AGW (trừ chế độ triển khai private nâng cao). Đặt route cụ thể cho dải backend thì được.
+- **Peering:** AGW ở hub, backend ở spoke được (cần peering cho phép forwarded traffic khi qua firewall).
+
+## TLS và bảo mật kết nối
+
+| Mô hình | Client ↔ AGW | AGW ↔ Backend | Dùng khi |
+| --- | --- | --- | --- |
+| **TLS termination (offload)** | HTTPS | HTTP | Giảm tải mã hoá cho backend, quản lý certificate ở một chỗ |
+| **End-to-end TLS** | HTTPS | HTTPS | Yêu cầu tuân thủ, dữ liệu nhạy cảm không đi trần trong VNet. AGW giải mã để kiểm tra (WAF, routing) rồi mã hoá lại |
+| **TLS passthrough** | Không hỗ trợ ở L7 | | Cần nguyên vẹn TLS tới backend thì dùng Load Balancer |
+
+- **Mutual TLS (mTLS):** AGW yêu cầu client xuất trình certificate, kiểm tra theo CA tin cậy bạn upload.
+- **SSL policy:** chọn phiên bản TLS tối thiểu và bộ cipher (predefined hoặc custom). Nên dùng TLS 1.2 trở lên.
+- Certificate lấy từ **Key Vault** cần user-assigned **managed identity** có quyền đọc secret.
+
+## Web Application Firewall (WAF_v2)
+
+WAF kiểm tra request ở tầng ứng dụng, chặn các tấn công web phổ biến (SQL injection, XSS, local/remote file inclusion, command injection, bot xấu...).
+
+### WAF policy
+
+- Cấu hình WAF nằm trong **WAF policy** (tài nguyên riêng), có thể gắn ở 3 mức: **toàn gateway**, **theo listener**, **theo path rule**. Mức hẹp hơn ghi đè mức rộng.
+- Một policy dùng chung được cho nhiều AGW.
+
+### Mode
+
+| Mode | Hành vi | Dùng khi |
+| --- | --- | --- |
+| **Detection** | Chỉ **ghi log**, không chặn | Giai đoạn đầu, tinh chỉnh để tránh chặn nhầm |
+| **Prevention** | **Chặn** request vi phạm, trả **HTTP 403** | Chạy thật |
+
+> Khi tạo WAF policy từ Portal, mode thường mặc định là **Detection**. Nhớ đổi sang Prevention nếu bài yêu cầu chặn.
+
+### Managed rule set
+
+- **OWASP CRS** (ví dụ 3.2) và **Microsoft Default Rule Set (DRS)**, bản mới dựa trên OWASP và bổ sung rule của Microsoft Threat Intelligence. Nên chọn phiên bản mới nhất được hỗ trợ.
+- Thêm **Bot Manager rule set** để chặn bot xấu/cho phép bot tốt.
+- Có thể **tắt từng rule** hoặc từng nhóm rule khi gây false positive.
+
+### Anomaly scoring (CRS 3.x trở lên)
+
+- Mỗi rule khớp cộng điểm theo mức độ: **Critical 5, Error 4, Warning 3, Notice 2**.
+- Request bị chặn (ở Prevention) khi **tổng điểm ≥ 5**. Vì vậy một rule Critical (như SQLi) chặn ngay, còn vài cảnh báo nhẹ riêng lẻ thì có thể không chặn.
+
+### Custom rule
+
+- Rule do bạn viết, **chạy trước managed rule**, có `priority` (số nhỏ chạy trước).
+- Kiểu: **MatchRule** (khớp điều kiện) và **RateLimitRule** (giới hạn số request theo thời gian, theo IP client).
+- Điều kiện khớp theo: IP, geo-location, header, query string, URI, body, method...
+- Hành động: **Allow, Block, Log** (một số bản có thêm challenge).
+
+### Exclusion
+
+Loại một trường (header, cookie, tham số) khỏi việc kiểm tra để tránh false positive (ví dụ trường chứa HTML hợp lệ).
+
+### Giới hạn cần biết
+
+- Có giới hạn kích thước body được kiểm tra và kích thước upload; bật/tắt **request body inspection** được.
+- WAF **không thay** cho bảo mật ứng dụng (xác thực, phân quyền, code an toàn). Nó là lớp phòng thủ bổ sung.
+- Nên kết hợp **DDoS Protection** cho Public IP khi cần chống tấn công volumetric (WAF chủ yếu xử lý L7).
+
+## Autoscaling, tính sẵn sàng và hiệu năng
+
+- v2 **autoscale**: đặt **min** và **max** instance (min có thể 0, max tối đa 125), hoặc chọn **manual** số instance cố định.
+- **Capacity Unit (CU)** là đơn vị tính phí theo mức dùng. Mỗi CU đo theo mức lớn nhất của ba thứ: tính toán (compute unit), kết nối bền (khoảng 2500 persistent connection) và băng thông (khoảng 2.22 Mbps).
+- Với tải ổn định/cần phản ứng nhanh, nên đặt **min instance > 0** vì scale-out mất vài phút.
+- **Availability Zones:** chọn nhiều zone để zone-redundant, SLA 99.95%.
+- Hỗ trợ **HTTP/2** (phía client), **WebSocket**, **connection draining**.
+
+## Tích hợp
+
+- **AKS:** *Application Gateway Ingress Controller (AGIC)* dùng AGW làm ingress. Hướng mới hơn là *Application Gateway for Containers*.
+- **Key Vault:** lấy certificate, tự động cập nhật.
+- **Private Link:** cho phép truy cập AGW qua private endpoint.
+- **Azure Monitor / Log Analytics / Microsoft Sentinel:** thu log và metric.
+- **Front Door → AGW:** Front Door lo CDN/global, AGW lo L7 trong region. Có thể khoá AGW chỉ nhận traffic từ Front Door (service tag `AzureFrontDoor.Backend` + kiểm tra header `X-Azure-FDID`).
+
+## Giám sát và xử lý sự cố
+
+### Metric chính
+
+| Metric | Ý nghĩa |
+| --- | --- |
+| Healthy / Unhealthy host count | Số backend khoẻ và hỏng (theo pool/settings) |
+| Total requests, Failed requests | Lưu lượng và số request lỗi |
+| Response status | Số response theo mã (2xx, 4xx, 5xx) |
+| Backend response status | Mã do **backend** trả về (phân biệt lỗi từ AGW và từ backend) |
+| Backend first byte response time | Độ trễ backend |
+| Compute Unit, Capacity Unit | Mức tiêu thụ, dùng để quyết định min/max autoscale và ước tính chi phí |
+| Current connections, Throughput | Kết nối và băng thông |
+
+### Log (Diagnostic settings)
+
+- **ApplicationGatewayAccessLog:** từng request (client IP, URL, mã trả về, backend nào).
+- **ApplicationGatewayFirewallLog:** request bị WAF khớp rule (rule ID, mode, action). Dùng để biết chặn nhầm rule nào.
+- **ApplicationGatewayPerformanceLog:** chỉ v1.
+- Bật **Backend health** trong Portal (hoặc `az network application-gateway show-backend-health`) để xem từng backend healthy hay unhealthy và lý do.
+
+### Mã lỗi hay gặp
+
+| Mã | Nguyên nhân thường gặp |
+| --- | --- |
+| **502 Bad Gateway** | Backend unhealthy/không phản hồi; NSG backend chặn `snet-agw`; probe sai host/path; certificate backend không khớp (end-to-end TLS); backend đóng kết nối |
+| **504 Gateway Timeout** | Backend trả lời chậm hơn **request time-out** của backend settings |
+| **403 Forbidden** | **WAF chặn** (Prevention), hoặc custom rule Block; xem Firewall log |
+| **400 Bad Request** | Header/request không hợp lệ, hoặc kích thước vượt giới hạn |
+| **404** | Không có path/host khớp và pool mặc định không có nội dung đó |
+| Gateway lỗi hoặc `Failed` | Thiếu rule NSG `GatewayManager` 65200-65535, subnet quá nhỏ, hoặc UDR sai |
+
+Mẹo debug khi redirect lạ: app backend tự redirect sang hostname nội bộ của nó. Giữ host header gốc của client (không override) hoặc cấu hình app dùng `X-Forwarded-Host`.
+
+## Chi phí (tham khảo, đối chiếu trang giá của Azure)
+
+- Tính theo giờ gồm **phí cố định** (theo gateway) và **phí Capacity Unit** theo mức dùng thực tế. Thêm Public IP và băng thông ra ngoài.
+- Theo ước tính trong `bai-tap-network.md`: WAF_v2 khoảng **$0.443/giờ cố định + khoảng $0.0144/CU/giờ**, tức khoảng **$330/tháng** nếu để chạy liên tục. Standard_v2 rẻ hơn khoảng một nửa phí cố định.
+- **Stop/Start:** gateway v2 dừng được bằng `az network application-gateway stop` và **không bị tính tiền khi đang stopped**. Dừng thay vì xoá nếu muốn giữ cấu hình.
+
+## So sánh với các dịch vụ khác
+
+| | Load Balancer | **Application Gateway** | Front Door | Traffic Manager |
+| --- | --- | --- | --- | --- |
+| Tầng | L4 | **L7 (HTTP/S)** | L7 | DNS |
+| Phạm vi | Regional (hoặc global tier) | **Regional** | Toàn cầu (edge) | Toàn cầu |
+| Giao thức | TCP/UDP bất kỳ | **HTTP/HTTPS/WebSocket** | HTTP/HTTPS | Mọi thứ có tên DNS |
+| Routing theo URL/host | Không | **Có** | Có | Không (theo DNS) |
+| TLS termination | Không | **Có** | Có | Không |
+| WAF | Không | **Có** (WAF_v2) | Có (Premium/Standard) | Không |
+| Traffic đi qua dịch vụ | Có | **Có** | Có | Không (chỉ trả lời DNS) |
+| Backend private (VNet) | Có | **Có** | Qua Private Link (Premium) | Không |
+
+**Chọn nhanh:**
+
+- Web/API trong **một region**, cần URL routing hoặc WAF hoặc TLS termination → **Application Gateway**.
+- Traffic **không phải HTTP** (SQL, RDP, game, MQTT) hoặc cần tốc độ tối đa → **Load Balancer**.
+- Ứng dụng **nhiều region**, cần CDN, failover toàn cầu → **Front Door** (có thể đặt trước AGW).
+- Chỉ cần failover theo DNS cho nhiều loại dịch vụ → **Traffic Manager**.
+- Mẫu kết hợp phổ biến: **Front Door → Application Gateway (WAF) → Load Balancer (internal) → VM**.
+
+## Hạn chế cần nhớ
+
+- Chỉ hỗ trợ **HTTP/HTTPS/WebSocket** (và L4 proxy ở bản mới), không phải mọi TCP/UDP.
+- Chỉ trong **một region**; backend ở region khác vẫn đi được qua peering nhưng tăng độ trễ.
+- Subnet **riêng**, nên đặt kích thước **/24**; không đổi subnet sau khi tạo dễ dàng.
+- Khi đổi cấu hình lớn (ví dụ SKU, subnet), có thể phải **tạo lại**.
+- Thời gian tạo/cập nhật gateway **vài phút đến hơn chục phút**; trong lúc `Updating` không sửa thêm được.
+- Có **giới hạn** số listener, rule, pool, certificate và kích thước request/header (đối chiếu trang *Azure subscription and service limits*).
+- Backend chỉ thấy **IP của AGW** làm nguồn; muốn IP thật của client phải đọc `X-Forwarded-For`.
+
+## Lab: Application Gateway WAF với path-based routing
+
+Mô hình đã làm ở Bài 10 trong `bai-tap-network.md`.
+
+```
+Internet → pip-agw → AGW WAF_v2 (snet-agw 10.20.0.0/24)
+                        ├─ /images/* → pool-images → vm-images (snet-web 10.20.1.0/24)
+                        ├─ /api/*    → pool-api    → vm-api
+                        └─ còn lại   → pool mặc định
+```
+
+Các bước chính (Portal hoặc CLI):
+
+1. Tạo VNet `10.20.0.0/16` với `snet-agw` (`/24`) và `snet-web` (`/24`).
+2. Tạo 2 VM nginx trong `snet-web` (cloud-init tạo sẵn `/images/index.html` và `/api/index.html`, in ra `hostname`). Mở NSG chỉ cho phép từ `snet-agw`, không mở SSH ra Internet.
+3. Tạo WAF policy: OWASP, **Prevention**.
+4. Tạo AGW `WAF_v2` (capacity 1), frontend Public IP, listener HTTP 80, backend settings HTTP 80.
+5. Thêm 2 pool, URL path map (`/images/*` → `pool-images`, `/api/*` → `pool-api`), rule `PathBasedRouting`.
+6. Kiểm tra:
+
+```bash
+curl http://$PIP/images/        # images - vm-images
+curl http://$PIP/api/           # api - vm-api
+curl -i -G --data-urlencode "id=1' OR '1'='1" http://$PIP/    # HTTP 403 (WAF chặn)
+```
+
+7. Nếu 502: xem **Backend health**. Nếu 403 ngoài ý muốn: xem **Firewall log** để biết rule nào chặn.
+
+Custom rule mẫu (chặn User-Agent chứa `sqlmap`):
+
+```bash
+az network application-gateway waf-policy custom-rule create -g $RG --policy-name waf-agw \
+  -n blocksqlmap --priority 10 --rule-type MatchRule --action Block
+az network application-gateway waf-policy custom-rule match-condition add -g $RG --policy-name waf-agw \
+  -n blocksqlmap --match-variables RequestHeaders.User-Agent --operator Contains \
+  --values sqlmap --transform Lowercase
+```
+
+Dừng và chạy lại để tiết kiệm tiền:
+
+```bash
+az network application-gateway stop  -g $RG -n agw-lab
+az network application-gateway start -g $RG -n agw-lab
+```
+
+**Dọn dẹp:** xoá cả resource group (`az group delete -n rg-agw --yes --no-wait`), vì AGW tính tiền theo giờ.
+
+## Tóm tắt nhanh
+
+- AGW = **reverse proxy L7** trong một region: kết thúc kết nối client, đọc HTTP, rồi gọi backend.
+- Chuỗi cấu hình: **Frontend IP → Listener → Routing rule → Backend settings → Backend pool**, kèm **Health probe**.
+- **Path-based** (`/images/*`, `/api/*`) dùng URL path map; **Multi-site** dùng host name. Path giữ nguyên khi tới backend trừ khi rewrite.
+- **Subnet riêng /24**; NSG phải cho phép **`GatewayManager` TCP 65200-65535**; không trỏ `0.0.0.0/0` sang NVA.
+- **WAF_v2:** policy có mode **Detection** (chỉ log) và **Prevention** (chặn, trả **403**); rule set OWASP/DRS dùng **anomaly scoring** (ngưỡng 5); thêm **custom rule** và **exclusion**.
+- **502** thường do backend unhealthy hoặc NSG/probe sai; **504** do timeout; **403** do WAF.
+- Chọn **AGW** cho web L7 một region; **LB** cho TCP/UDP; **Front Door** cho đa region. Không dùng v1 (đã ngừng hỗ trợ).
+- Đắt (khoảng **$330/tháng**): chạy xong thì **xoá hoặc stop**.
