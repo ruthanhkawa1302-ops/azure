@@ -1733,6 +1733,169 @@ Sửa request/response khi đi qua AGW (chỉ v2):
 
 Trang lỗi tuỳ biến cho **403** và **502** (HTML lưu ở blob/URL công khai).
 
+## Backend pool và Backend settings khác nhau thế nào
+
+Hai thứ này hay bị nhầm vì cùng xuất hiện trong rule và đều thuộc "phía backend". Cách nhớ ngắn gọn:
+
+| | **Backend pool** | **Backend settings** |
+| --- | --- | --- |
+| Trả lời câu hỏi | **ĐI ĐẾN ĐÂU?** (máy nào nhận request) | **GỌI NHƯ THẾ NÀO?** (giao thức, cổng, cách gọi) |
+| Nội dung | Danh sách đích: **VM/NIC, VMSS, IP, FQDN, App Service** | **Protocol** (HTTP/HTTPS), **Port**, cookie affinity, connection draining, timeout, override path/host, **health probe**, trusted root certificate |
+| Ví dụ | `pool-images` = {`10.20.1.4`}, `pool-api` = {`10.20.1.5`, `10.20.1.6`} | `bs-http` = HTTP, cổng 80, timeout 20 giây |
+| Tên gọi cũ | Backend pool | **HTTP settings** (Portal cũ và CLI vẫn dùng tên này) |
+| Lệnh CLI | `az network application-gateway address-pool ...` | `az network application-gateway http-settings ...` |
+
+Ví von: **pool** là danh sách *địa chỉ người nhận*, còn **settings** là *cách gửi* (gửi bằng đường nào, cổng nào, chờ bao lâu, có cần ký nhận bằng HTTPS không).
+
+### Mối quan hệ giữa chúng
+
+```
+Listener ──► Routing rule ──┬─► Backend pool      (đến máy nào)
+                            └─► Backend settings  (gọi bằng cách nào)
+```
+
+- Một **rule** (hoặc một dòng path) luôn chọn **cả hai**: một pool **và** một settings.
+- Quan hệ là **nhiều–nhiều**, hai thứ độc lập nhau:
+  - **Một settings dùng cho nhiều pool.** Ở Bài 10, `bs-http` dùng chung cho `pool-images` và `pool-api` vì cả hai backend đều nghe HTTP cổng 80.
+  - **Một pool dùng với nhiều settings** ở các rule khác nhau (ví dụ cùng một pool nhưng một rule gọi HTTP, rule khác gọi HTTPS).
+- **Chia traffic theo pool** (path nào đi VM nào) và **cách nói chuyện với backend** (cổng, TLS, timeout) là hai việc tách riêng, nên được tách thành hai tài nguyên.
+
+### Khi nào tạo thêm pool, khi nào tạo thêm settings
+
+| Tình huống | Tạo thêm |
+| --- | --- |
+| Có **nhóm máy khác** phục vụ một phần ứng dụng (web, api, images) | **Backend pool** mới |
+| Thêm VM cùng vai trò để chia tải | **Không tạo mới**, chỉ thêm VM vào pool hiện có |
+| Backend nghe **cổng khác** (ví dụ API ở `8080`) | **Backend settings** mới |
+| Backend dùng **HTTPS** (end-to-end TLS) trong khi nhóm khác dùng HTTP | **Backend settings** mới |
+| API chậm cần **timeout dài hơn** (ví dụ 120 giây) | **Backend settings** mới |
+| Cần **cookie affinity** chỉ cho một ứng dụng | **Backend settings** mới |
+| Backend là **App Service** cần đổi host header | **Backend settings** mới (bật override host name) |
+| Muốn **probe tuỳ biến** (ví dụ `/health`) cho một nhóm | **Backend settings** mới, gắn custom probe vào đó |
+
+### Điểm dễ nhầm cần nhớ
+
+- **Health probe gắn vào Backend settings, không gắn vào pool.** Vì vậy trạng thái Healthy hoặc Unhealthy trong **Backend health** được tính theo **cặp (pool, settings)**. Cùng một VM, dùng settings khác thì có thể có kết quả khác.
+- **Cổng và giao thức nằm ở settings**, không nằm ở pool. Pool chỉ chứa địa chỉ (IP, FQDN, NIC). Vì vậy muốn đổi cổng backend thì sửa settings, không sửa pool.
+- **Mọi VM trong cùng pool** nhận cùng một settings khi dùng chung rule (cùng cổng, cùng giao thức), nên các VM trong một pool nên giống nhau.
+- Trong **path-based rule**, mỗi dòng path chọn **một pool và một settings riêng**, nên `/api/*` có thể dùng settings timeout dài còn `/images/*` dùng settings mặc định.
+- Backend pool **trống** hoặc settings **sai cổng** đều dẫn tới **502**: kiểm tra lần lượt pool có VM chưa, settings có đúng cổng và giao thức chưa.
+
+### Áp dụng cho Bài 10
+
+| Thành phần | Giá trị |
+| --- | --- |
+| Pool | `pool-images` = VM images, `pool-api` = VM api |
+| Settings | `bs-http` = HTTP, 80 (dùng chung cho cả hai pool) |
+| Path `/images/*` | `pool-images` + `bs-http` |
+| Path `/api/*` | `pool-api` + `bs-http` |
+| Mặc định (không khớp path) | `pool-images` + `bs-http` |
+
+Cả hai backend cùng nghe HTTP cổng 80 nên chỉ cần **một** settings. Chỉ khi backend khác cổng, khác giao thức hoặc khác yêu cầu timeout mới cần tạo thêm settings.
+
+## Chi tiết màn hình "Add a routing rule" trên Portal
+
+Màn hình này xuất hiện ở tab **Configuration** khi tạo AGW (hoặc ở **agw → Rules → + Routing rule** sau khi tạo). Một rule gồm: phần chung (tên, priority) và hai tab **Listener** và **Backend targets**. Tên nút và vị trí có thể khác chút tuỳ phiên bản Portal.
+
+```
+Add a routing rule
+├─ Rule name, Priority
+├─ Tab Listener         → client vào bằng cách nào (IP, port, HTTP/HTTPS, host, certificate)
+└─ Tab Backend targets  → request đi tới đâu (pool, backend settings, hoặc redirect, path-based)
+```
+
+### Phần chung
+
+| Mục | Ý nghĩa | Gợi ý cho Bài 10 |
+| --- | --- | --- |
+| **Rule name** | Tên rule, phải duy nhất trong gateway | `rule1` |
+| **Priority** | Độ ưu tiên từ **1 đến 20000**, số **nhỏ chạy trước**. Bắt buộc với v2. Chỉ quan trọng khi nhiều rule có thể cùng khớp một request (ví dụ nhiều listener trùng port) | `100` |
+
+### Tab 1. Listener
+
+Mô tả "cửa vào" mà client gọi tới.
+
+| Mục | Ý nghĩa | Gợi ý cho Bài 10 |
+| --- | --- | --- |
+| **Listener name** | Tên listener | `listener-http` |
+| **Frontend IP** | Dùng IP nào để nhận traffic: **Public** (`pip-agw`) hay **Private** | Public |
+| **Protocol** | **HTTP** hoặc **HTTPS**. HTTPS bắt buộc có certificate (TLS termination) | HTTP |
+| **Port** | Cổng lắng nghe | `80` |
+| **Listener type** | **Basic**: nhận mọi request vào IP:port này. **Multi site**: chỉ nhận request có đúng host name | Basic |
+| **Host type, Host name** (chỉ Multi site) | Host name cần khớp, ví dụ `www.contoso.com`, có thể dùng wildcard `*.contoso.com` | Không cần |
+| **Certificate** (chỉ HTTPS) | Upload file `.pfx` kèm mật khẩu, hoặc chọn certificate trong **Key Vault** (cần managed identity) | Không cần |
+| **Custom error pages URL** | URL trang HTML riêng cho lỗi 403 hoặc 502 | Để trống |
+
+### Tab 2. Backend targets
+
+Quyết định request đi tới đâu.
+
+**Các ô trong ảnh:**
+
+| Mục | Ý nghĩa | Gợi ý cho Bài 10 |
+| --- | --- | --- |
+| **Target type** | **Backend pool(s)**: chuyển request tới backend. **Redirection**: trả mã 301/302/303/307/308 để client tự gọi nơi khác | Backend pool(s) |
+| **Pool selection algo.** | Cách chọn pool khi chọn Backend pool(s). **Single pool** = mỗi request đi tới **đúng một pool** (đây là cách thường dùng, và là mặc định). Các tuỳ chọn khác (nếu Portal có) dùng để chia traffic giữa nhiều pool | Single pool |
+| **Backend pool** | Pool đích của rule. Ở rule path-based, đây là **pool mặc định** cho mọi path không khớp dòng nào bên dưới. Có link **Add new** để tạo pool ngay | `pool-images` |
+| **Backend settings** | Cách AGW gọi backend (cổng, giao thức, timeout...). Dùng chung được giữa nhiều pool. Link **Add new** để tạo | `bs-http` |
+
+Nếu **Target type = Redirection** thì các ô sẽ đổi thành:
+
+| Mục | Ý nghĩa |
+| --- | --- |
+| **Redirection type** | **Permanent (301)**, **Found (302)**, **See other (303)** hoặc **Temporary (307)**. Dùng 301 cho chuyển hướng vĩnh viễn (HTTP → HTTPS) |
+| **Redirection target** | **Listener** (chuyển sang một listener khác trong cùng AGW, ví dụ listener HTTPS) hoặc **External site** (URL bên ngoài) |
+| **Include query string** | Giữ query string (`?a=1`) khi chuyển hướng |
+| **Include path** | Giữ path khi chuyển hướng |
+
+**Add new → Backend settings (tạo `bs-http`):**
+
+| Mục | Ý nghĩa | Gợi ý |
+| --- | --- | --- |
+| **Name** | Tên cấu hình | `bs-http` |
+| **Backend protocol** | HTTP hoặc HTTPS tới backend (HTTPS = end-to-end TLS) | HTTP |
+| **Backend port** | Cổng backend lắng nghe | `80` |
+| **Cookie-based affinity** | Dính phiên: cùng client luôn về cùng backend nhờ cookie `ApplicationGatewayAffinity` | Disable |
+| **Connection draining** | Khi gỡ backend, cho kết nối đang chạy thêm thời gian để hoàn tất | Disable |
+| **Request time-out (seconds)** | Chờ backend tối đa bao lâu, quá hạn trả **504** | Mặc định (20) |
+| **Override backend path** | Thay đường dẫn khi gọi backend. Ví dụ đặt `/` thì `/images/a.png` tới backend sẽ cắt phần khớp path | Để trống (giữ nguyên path) |
+| **Override with new host name** | Đổi host header gửi tới backend (cần cho App Service) | No |
+| **Use custom probe** | Dùng health probe tuỳ biến thay vì probe mặc định | No |
+
+### Path-based routing (cuối tab Backend targets)
+
+Phần này biến rule thành **path-based**. Bảng **Path based rules** liệt kê các dòng đã thêm (trong ảnh: `/images/*` → target `images` → `bs-http` → `pool-images`).
+
+Bấm **Add multiple targets to create a path-based rule** để mở màn hình **Add a path**:
+
+| Mục | Ý nghĩa | Ví dụ |
+| --- | --- | --- |
+| **Target type** | Backend pool(s) hoặc Redirection (giống phía trên) | Backend pool(s) |
+| **Path** | Đường dẫn cần khớp, dùng wildcard `*`. **Nhập nhiều path trong một dòng, cách nhau bằng dấu phẩy** (ô gợi ý `/foo/*,/bar/*`) | `/images/*` hoặc `/api/*` |
+| **Target name** | Tên dòng path map (khoá nội bộ, phải duy nhất trong rule) | `images`, `api` |
+| **Backend settings** | Backend settings dùng cho dòng này (có thể khác nhau cho từng path) | `bs-http` |
+| **Backend pool** | Pool nhận request khi path khớp | `pool-images`, `pool-api` |
+
+Nút **Discard changes and go back to routing rules** thoát màn hình thêm path và bỏ thay đổi đang nhập.
+
+**Quy tắc cần nhớ:**
+
+- Bảng này chỉ chứa các path **ngoại lệ**. Request không khớp dòng nào sẽ đi tới **Backend pool + Backend settings ở phía trên** (pool mặc định). Với Bài 10: `/api/*` → `pool-api`, `/images/*` → `pool-images`, mọi thứ còn lại → `pool-images`.
+- Path được xét **theo thứ tự trong bảng**, khớp dòng đầu tiên là dừng. Đặt path cụ thể trước path tổng quát.
+- Path **không phân biệt hoa thường** và `/images/*` không khớp đúng `/images` (không có dấu `/` cuối). Muốn khớp cả hai dùng `/images*`.
+- AGW **giữ nguyên path** khi gọi backend, nên backend phải có `/images/...` và `/api/...` (hoặc dùng Override backend path/URL rewrite).
+- Bấm **Add** ở cuối màn hình rule để lưu rule. Rule chưa lưu thì không được tính khi tạo gateway.
+
+**Ánh xạ sang CLI (để đối chiếu):**
+
+| Portal | CLI |
+| --- | --- |
+| Listener | `az network application-gateway http-listener create` |
+| Backend pool | `az network application-gateway address-pool create` |
+| Backend settings | `az network application-gateway http-settings create` |
+| Dòng trong Path based rules | `az network application-gateway url-path-map rule create` |
+| Rule (`rule1`) | `az network application-gateway rule create/update --rule-type PathBasedRouting --url-path-map ...` |
+
 ## Mạng và subnet
 
 - AGW phải nằm trong **subnet riêng** (`snet-agw`). Không đặt VM hay tài nguyên khác vào đó (chỉ được đặt thêm AGW khác).
@@ -1802,6 +1965,246 @@ Loại một trường (header, cookie, tham số) khỏi việc kiểm tra đ�
 - Có giới hạn kích thước body được kiểm tra và kích thước upload; bật/tắt **request body inspection** được.
 - WAF **không thay** cho bảo mật ứng dụng (xác thực, phân quyền, code an toàn). Nó là lớp phòng thủ bổ sung.
 - Nên kết hợp **DDoS Protection** cho Public IP khi cần chống tấn công volumetric (WAF chủ yếu xử lý L7).
+
+## WAF policy chi tiết (Application Gateway WAF policy)
+
+> Phần này đi sâu hơn mục "Web Application Firewall (WAF_v2)" ở trên. Tên mục và tuỳ chọn có thể khác chút tuỳ phiên bản Portal; rule set và giới hạn thay đổi theo thời gian, đối chiếu tài liệu chính thức khi dùng thật.
+
+### 1. WAF policy là gì
+
+- **WAF policy** (`Microsoft.Network/ApplicationGatewayWebApplicationFirewallPolicies`) là một **tài nguyên riêng**, chứa toàn bộ cấu hình WAF, sau đó **gắn (associate)** vào Application Gateway.
+- Chỉ dùng được với SKU **WAF_v2**. Gateway Standard_v2 không gắn được policy.
+- Thay thế cách cũ là **WAF configuration** nhúng thẳng trong gateway (legacy). Policy mới có nhiều tính năng hơn (custom rule nâng cao, rate limit, geo-match, bot protection, gắn theo từng site/path, rule set mới) nên nên dùng policy, và có thể **migrate** cấu hình cũ sang policy.
+- Một policy có thể dùng chung cho **nhiều gateway/listener**, và nên tạo cùng region với gateway cho đơn giản.
+
+```
+WAF policy
+├─ Policy settings      (state, mode, giới hạn body, custom response, JS challenge)
+├─ Managed rules        (rule set OWASP/DRS/Bot + exclusion + override từng rule)
+├─ Custom rules         (rule tự viết, chạy TRƯỚC managed rules)
+├─ Sensitive data       (log scrubbing: che dữ liệu nhạy cảm trong log)
+└─ Associations         (gắn vào: gateway / listener / path rule)
+```
+
+### 2. Các trang trong Portal (`waf-agw`)
+
+| Trang | Dùng để |
+| --- | --- |
+| **Overview** | Xem **Policy state**, **Policy mode**, số **Associations**. Có nút **Switch to prevention mode** (hoặc **Switch to detection mode**), **Disable**, **Delete**, **Refresh** |
+| **Policy settings** | Giới hạn body, custom response, JS challenge (**không** có ô Mode ở đây, Mode nằm ở Overview) |
+| **Managed rules** | Gán rule set, tắt/bật từng rule, đổi action từng rule, tạo exclusion |
+| **Custom rules** | Thêm rule tự viết (`+ Add custom rule`) |
+| **Associations** | Gắn policy vào gateway, listener, path rule |
+| **Sensitive data** | Log scrubbing |
+| **Properties, Locks, Activity log, Access control (IAM)** | Thuộc tính, khoá xoá, lịch sử thao tác, phân quyền |
+
+### 3. Policy state và Policy mode
+
+| | Giá trị | Ý nghĩa |
+| --- | --- | --- |
+| **Policy state** | Enabled / Disabled | **Disabled** = policy tồn tại nhưng **không kiểm tra gì cả** |
+| **Policy mode** | **Detection** | Phát hiện và **chỉ ghi log**, request vẫn đi qua tới backend |
+| | **Prevention** | Request vi phạm bị **chặn**, client nhận **HTTP 403** (hoặc mã bạn tự đặt) |
+
+- Policy tạo bằng Portal thường mặc định **Detection**. Muốn chặn phải **chuyển sang Prevention**.
+- Cấu hình mới cần **vài phút** mới áp dụng hết lên các instance của gateway.
+- Quy trình triển khai thực tế: **Detection** → đọc log, xử lý false positive → **Prevention**.
+
+### 4. Policy settings (từng ô)
+
+| Mục | Ý nghĩa | Ghi chú |
+| --- | --- | --- |
+| **Enforce request body inspection** | Có kiểm tra **nội dung body** của request (POST/PUT, JSON, form) hay không | Tắt thì WAF chỉ xem URL, header, cookie, **bỏ qua body**, dễ lọt tấn công qua body |
+| **Maximum request body inspection limit (KB)** | Phần body **đầu tiên** được WAF đọc để kiểm tra (mặc định 128) | Phần vượt quá giới hạn **không được kiểm tra** |
+| **Enforce custom maximum request body limit** + **Maximum request body size (KB)** | Giới hạn kích thước body tối đa; vượt thì bị từ chối (thường 413) | Không kể file upload |
+| **Enforce maximum file upload limit** + **Maximum file upload size (MB)** | Giới hạn dung lượng file upload (mặc định 100 MB) | Giới hạn trần phụ thuộc rule set, đối chiếu tài liệu |
+| **Block response status code** | Mã trả về khi chặn, mặc định **403** | Chỉ chấp nhận một số mã cố định (ví dụ 403, 405, 406, 429) |
+| **Block response body** | Nội dung HTML trả về khi chặn | Qua API/CLI cần mã hoá **base64** |
+| **JavaScript Challenge expiration (mins)** | Thời gian cookie thử thách JS còn hiệu lực (mặc định 30) | Dùng khi rule có action **JS Challenge** (phân biệt người và bot) |
+
+> WAF chỉ kiểm tra **request đi vào**. Nó **không** kiểm tra response từ backend và không kiểm tra nội dung frame WebSocket.
+
+### 5. Managed rules
+
+#### Rule set (bộ rule do Microsoft duy trì)
+
+| Rule set | Ghi chú |
+| --- | --- |
+| **OWASP CRS 3.2** | Bộ rule OWASP Core Rule Set phổ biến, đang được hỗ trợ. CRS 3.0 và 3.1 là bản cũ, nên tránh |
+| **Microsoft Default Rule Set (DRS) 2.x** | Bản mới của Microsoft, dựa trên OWASP, thêm rule từ Microsoft Threat Intelligence, ít false positive hơn. **Nên chọn bản mới nhất** nếu bài không yêu cầu đúng OWASP |
+| **Bot Manager rule set** | Phân loại bot: bot xấu (scraper, scanner), bot tốt (search engine), bot chưa xác định. Chạy kèm rule set chính |
+
+#### Rule group (nhóm theo loại tấn công)
+
+Mỗi rule set chia thành các nhóm, ví dụ: `REQUEST-942-APPLICATION-ATTACK-SQLI` (SQL injection), `REQUEST-941-...-XSS` (XSS), `...-LFI`, `...-RFI`, `...-RCE` (thực thi lệnh), `...-PHP`, `...-JAVA`, `PROTOCOL-ENFORCEMENT`, `PROTOCOL-ATTACK`, `METHOD-ENFORCEMENT`, `GENERAL`, `MS-ThreatIntel-*`. Mỗi rule có **Rule ID** (ví dụ `942100`: SQLi phát hiện bằng libinjection).
+
+Rule hay gặp khi làm lab:
+
+| Rule ID | Ý nghĩa |
+| --- | --- |
+| **942100, 942130...** | SQL injection (ví dụ `' OR '1'='1`) |
+| **941100...** | XSS |
+| **920350** | Host header là địa chỉ IP (xuất hiện khi gọi thẳng `http://<IP>/`, thường chỉ cộng ít điểm) |
+| **949110** | **Inbound Anomaly Score Exceeded**: tổng điểm vượt ngưỡng, đây là rule thực sự **chặn** request ở chế độ anomaly scoring |
+
+#### Anomaly scoring (CRS 3.x và DRS 2.x)
+
+- Mỗi rule khớp **cộng điểm** theo mức: **Critical = 5, Error = 4, Warning = 3, Notice = 2**.
+- Cuối request, nếu **tổng điểm ≥ 5** thì rule 949110 kích hoạt: ở **Prevention** request bị chặn, ở **Detection** chỉ ghi log.
+- Hệ quả: một rule Critical (SQLi) chặn ngay; vài rule Warning riêng lẻ (3 điểm) thì **chưa chặn**, nhưng hai rule Warning cộng lại (6) thì chặn.
+
+#### Tuỳ chỉnh rule
+
+| Thao tác | Ý nghĩa |
+| --- | --- |
+| **Enable / Disable rule** (hoặc cả rule group) | Tắt rule gây **false positive**. Tắt càng ít càng tốt |
+| **Change action** (một số rule set) | Đổi action của một rule: **Log**, **Block**, **AnomalyScoring**, **JS Challenge** |
+| **Exclusion** | Loại **một trường cụ thể** khỏi việc kiểm tra thay vì tắt cả rule (xem dưới) |
+
+#### Exclusion (ngoại lệ)
+
+Dùng khi một trường hợp lệ bị chặn nhầm (ví dụ ô nhập HTML, token chứa ký tự lạ). Cấu hình gồm:
+
+| Mục | Giá trị |
+| --- | --- |
+| **Match variable** | Request header name, Request cookie name, Request args name (query string), Request body POST args name, Request body JSON args name |
+| **Selector match operator** | Equals, Starts with, Ends with, Contains, Equals any |
+| **Selector** | Tên trường, ví dụ `comment` hoặc `X-Custom` |
+| **Áp dụng cho** | Toàn bộ rule set, một rule group, hoặc từng rule cụ thể |
+
+> Ưu tiên **exclusion hẹp** (đúng trường, đúng rule) hơn là tắt rule, vì tắt rule làm mất bảo vệ cho mọi request.
+
+### 6. Custom rules
+
+Rule do bạn tự viết, **chạy trước managed rules**.
+
+| Mục | Ý nghĩa |
+| --- | --- |
+| **Priority** | **1 đến 100**, **số nhỏ chạy trước**, không được trùng |
+| **Rule type** | **MatchRule** (khớp điều kiện) hoặc **RateLimitRule** (giới hạn số request) |
+| **Match conditions** | Một hoặc nhiều điều kiện. **Nhiều condition trong một rule là AND**; nhiều **giá trị** trong một condition là OR |
+| **Match variable** | `RemoteAddr` (IP client), `RequestMethod`, `QueryString`, `PostArgs`, `RequestUri`, `RequestHeaders`, `RequestBody`, `RequestCookies`, `SocketAddr` |
+| **Operator** | `IPMatch`, `Equal`, `Contains`, `BeginsWith`, `EndsWith`, `LessThan`/`GreaterThan` (và `OrEqual`), `Regex`, `GeoMatch` |
+| **Negate** | Đảo điều kiện (ví dụ "IP **không** thuộc dải này") |
+| **Transform** | Chuẩn hoá giá trị trước khi so khớp: `Lowercase`, `Trim`, `UrlDecode`, `UrlEncode`, `RemoveNulls`, `HtmlEntityDecode` |
+| **Action** | **Allow** (cho qua, **bỏ qua** các rule còn lại), **Block** (chặn), **Log** (ghi log, tiếp tục xét rule sau), **JS Challenge** |
+
+**Rate limit rule** có thêm: **Duration** (1 hoặc 5 phút), **Threshold** (số request tối đa trong khoảng đó) và **Group by** (theo `ClientAddr` hoặc `GeoLocation`, hoặc không gom). Dùng để chặn brute-force đăng nhập, scraper.
+
+**Thứ tự xử lý một request:**
+
+```
+Custom rules (theo priority)  →  Bot Manager  →  Managed rule set (CRS/DRS)  →  Backend
+   Allow: qua luôn, bỏ qua phần sau        Block: dừng ngay, trả 403
+```
+
+Ví dụ thực tế:
+
+- Chặn theo quốc gia: `RemoteAddr` + `GeoMatch` = `CN` → Block.
+- Chỉ cho văn phòng vào trang admin: điều kiện 1 `RequestUri` Contains `/admin`, điều kiện 2 `RemoteAddr` **Negate** `IPMatch` dải IP văn phòng → Block.
+- Cho phép IP monitoring bỏ qua WAF: `IPMatch` → **Allow** (priority nhỏ nhất).
+
+### 7. Associations (gắn policy)
+
+| Mức gắn | Phạm vi | Dùng khi |
+| --- | --- | --- |
+| **Gateway (global)** | Mọi listener của gateway | Policy mặc định |
+| **Listener (per-site)** | Chỉ một listener (một site/host) | Mỗi site một mức bảo vệ khác nhau |
+| **Path rule (per-URI)** | Chỉ một path trong path-based rule | `/api/*` cần luật chặt hơn `/images/*` |
+
+- **Mức hẹp hơn ghi đè hoàn toàn** mức rộng hơn (không gộp rule của hai policy). Listener có policy riêng thì policy của gateway **không áp dụng** cho listener đó.
+- Policy **chưa gắn** vào đâu thì không có tác dụng (Overview hiện `Associations: 0`).
+- Một policy gắn được nhiều gateway/listener; một listener chỉ có **một** policy.
+
+### 8. Sensitive data (log scrubbing)
+
+Che giá trị nhạy cảm trong log WAF (hiện thành `********`) để mật khẩu, token không lộ trong Log Analytics.
+
+- Chọn **Match variable**: Request Header Names, Request Cookie Names, Request Args Names, Request Post Args Names, Request JSON Args Names, Request IP Address.
+- Chọn **operator**: `Equals` (đúng tên) hoặc `Equals Any` (mọi giá trị của loại đó) và **selector** (ví dụ `password`).
+
+### 9. Giám sát và log của WAF
+
+1. Bật **Diagnostic settings** của **gateway** (không phải của policy), chọn log **ApplicationGatewayFirewallLog**, gửi vào **Log Analytics workspace**.
+2. Trường quan trọng: `ruleId`, `ruleGroup`, `message`, **`action`** (`Matched`, `Detected`, `Blocked`, `Allowed`), `clientIp`, `requestUri`, `hostname`, `policyId`, `policyScope` (Global, Listener, Location), `transactionId`.
+3. **Metric** liên quan: **WAF Total Requests**, **WAF Managed Rule Matches**, **WAF Custom Rule Matches**, **WAF Bot Protection Matches**.
+
+Truy vấn KQL xem request bị WAF xử lý:
+
+```kusto
+AzureDiagnostics
+| where ResourceType == "APPLICATIONGATEWAYS" and Category == "ApplicationGatewayFirewallLog"
+| project TimeGenerated, clientIp_s, requestUri_s, ruleId_s, action_s, Message
+| order by TimeGenerated desc
+```
+
+Gom theo rule để tìm rule gây false positive nhiều nhất:
+
+```kusto
+AzureDiagnostics
+| where Category == "ApplicationGatewayFirewallLog"
+| summarize hits = count() by ruleId_s, Message
+| order by hits desc
+```
+
+### 10. Quy trình tinh chỉnh (tuning) khuyến nghị
+
+1. Tạo policy, gán rule set mới nhất, để **Detection**, gắn vào gateway.
+2. Chạy traffic thật hoặc test kỹ (đủ các chức năng ứng dụng) trong vài ngày.
+3. Đọc **Firewall log**, tìm rule khớp với request **hợp lệ** (false positive).
+4. Xử lý từng cái: ưu tiên **exclusion hẹp**, sau đó mới **tắt rule**, cuối cùng mới giảm mức bảo vệ.
+5. Thêm **custom rule** (rate limit, geo, allow-list IP quản trị).
+6. Chuyển sang **Prevention**, theo dõi log thêm một thời gian.
+
+### 11. Tạo và cấu hình bằng Azure CLI
+
+```bash
+# Tạo policy với OWASP 3.2, rồi chuyển Prevention
+az network application-gateway waf-policy create -g $RG -n waf-agw --type OWASP --version 3.2
+az network application-gateway waf-policy policy-setting update -g $RG --policy-name waf-agw \
+  --state Enabled --mode Prevention
+
+# Xem trạng thái nhanh
+az network application-gateway waf-policy show -g $RG -n waf-agw \
+  --query "{mode:policySettings.mode, state:policySettings.state, rulesets:managedRules.managedRuleSets[].{t:ruleSetType,v:ruleSetVersion}, gateways:applicationGateways[].id}" -o jsonc
+
+# Tắt một rule gây false positive
+az network application-gateway waf-policy managed-rule rule-set add -g $RG --policy-name waf-agw \
+  --type OWASP --version 3.2 \
+  --group-name REQUEST-942-APPLICATION-ATTACK-SQLI --rules 942100
+
+# Exclusion: bỏ qua trường query string tên "comment"
+az network application-gateway waf-policy managed-rule exclusion add -g $RG --policy-name waf-agw \
+  --match-variable RequestArgNames --selector-match-operator Equals --selector comment
+
+# Gắn policy vào gateway
+az network application-gateway update -g $RG -n agw-lab --waf-policy waf-agw
+```
+
+> Lệnh `rule-set add ... --rules` ở trên **tắt** các rule được liệt kê trong nhóm đó. Cú pháp CLI thay đổi theo phiên bản, dùng `--help` để đối chiếu.
+
+### 12. Xử lý sự cố WAF
+
+| Hiện tượng | Nguyên nhân thường gặp | Cách xử lý |
+| --- | --- | --- |
+| **Tấn công thử không bị chặn** (ví dụ `?id=1' OR '1'='1` vẫn ra nội dung) | Mode còn **Detection**; policy **chưa gắn** (Associations = 0); rule set **trống hoặc bị disable**; Policy state **Disabled**; listener/path có **policy riêng** ghi đè; **chưa đợi** cấu hình áp dụng | Kiểm tra lần lượt Overview (mode, state), Managed rules, Associations; đợi 1 đến 5 phút; test bằng `curl` thay vì trình duyệt |
+| **Request hợp lệ bị 403** | False positive của một rule | Xem Firewall log lấy `ruleId`, tạo exclusion hẹp hoặc tắt rule đó |
+| **Chỉ thấy log `Detected`, không `Blocked`** | Đang ở Detection | Chuyển Prevention |
+| **POST có body độc hại vẫn qua** | Tắt body inspection, hoặc payload nằm sau 128 KB đầu | Bật **Enforce request body inspection**, xem giới hạn |
+| **413** | Body hoặc file upload vượt giới hạn trong Policy settings | Tăng giới hạn hợp lý hoặc đổi cách upload |
+| Không thấy log | Chưa bật **Diagnostic settings** cho **gateway** | Bật log `ApplicationGatewayFirewallLog` |
+
+Phân biệt **403 do WAF** và **403 do backend**: trang chặn của WAF là trang `403 Forbidden` kèm chữ `Microsoft-Azure-Application-Gateway/v2`; còn 403 từ nginx có chữ `nginx`. Cách chắc chắn nhất là tìm `transactionId` hoặc `ruleId` trong Firewall log.
+
+### 13. Điểm cần nhớ về WAF policy
+
+- WAF policy là **tài nguyên riêng**, phải **gắn** vào gateway/listener/path thì mới có tác dụng.
+- **Mode** nằm ở **Overview**, không phải Policy settings. Mặc định thường là **Detection**, muốn chặn phải đổi sang **Prevention**.
+- Thứ tự: **Custom rules → Bot Manager → Managed rules**. `Allow` ở custom rule bỏ qua phần còn lại.
+- CRS 3.x và DRS 2.x dùng **anomaly scoring**, ngưỡng chặn là **5**.
+- Policy mức **hẹp hơn ghi đè hoàn toàn** mức rộng hơn.
+- WAF chỉ kiểm tra **request vào**, giới hạn kiểm tra body **128 KB đầu**.
+- Triển khai theo vòng: **Detection → tinh chỉnh → Prevention**.
 
 ## Autoscaling, tính sẵn sàng và hiệu năng
 
