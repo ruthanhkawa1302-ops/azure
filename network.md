@@ -2350,3 +2350,542 @@ az network application-gateway start -g $RG -n agw-lab
 - **502** thường do backend unhealthy hoặc NSG/probe sai; **504** do timeout; **403** do WAF.
 - Chọn **AGW** cho web L7 một region; **LB** cho TCP/UDP; **Front Door** cho đa region. Không dùng v1 (đã ngừng hỗ trợ).
 - Đắt (khoảng **$330/tháng**): chạy xong thì **xoá hoặc stop**.
+
+---
+
+# Azure Route Table (User Defined Route - UDR)
+
+> Phần này tổng hợp từ kiến thức về Azure, không lấy từ slide. Giá, giới hạn và tên tuỳ chọn thay đổi theo thời gian, hãy đối chiếu tài liệu chính thức. Các lệnh trong bài tập **chưa được chạy thử**, nếu lệnh nào lỗi hãy kiểm tra lại cú pháp bằng `--help`.
+
+## Tổng quan
+
+- Mỗi gói tin ra khỏi một VM đều được Azure tra **bảng định tuyến (route table)** của subnet để biết gửi tiếp đến đâu (**next hop**).
+- Azure tự tạo sẵn **system route**, bạn không cần cấu hình gì thì VM vẫn nói chuyện được với VM khác trong VNet và ra Internet.
+- Khi muốn **thay đổi đường đi** (ví dụ ép mọi traffic qua firewall), bạn tạo **Route table** chứa các **User Defined Route (UDR)** rồi **gắn vào subnet**.
+- Route table chỉ là **chỉ đường**, không phải bộ lọc. Chặn hoặc cho phép traffic là việc của **NSG** hoặc firewall.
+
+> Ví von: system route là **bản đồ mặc định** của thành phố. UDR là **biển chỉ đường tạm** bạn dựng thêm ("xe đi hướng kia thì rẽ phải vào bãi kiểm tra"). Biển cụ thể hơn thì tài xế nghe theo biển đó.
+
+## System route (route mặc định của Azure)
+
+| Địa chỉ đích | Next hop | Ý nghĩa |
+| --- | --- | --- |
+| Address space của VNet (ví dụ `10.30.0.0/16`) | **Virtual network** | Đi thẳng tới VM khác trong VNet |
+| `0.0.0.0/0` | **Internet** | Mọi thứ không khớp route khác thì ra Internet |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` | **None** | Dải private/CGNAT **không thuộc VNet** thì bị bỏ (drop), trừ khi có route cụ thể hơn |
+
+Azure **tự thêm route** khi bạn bật một số tính năng:
+
+| Tính năng | Route được thêm |
+| --- | --- |
+| **VNet peering** | Address space của VNet bên kia, next hop **VNet peering** |
+| **VPN/ExpressRoute gateway** (có BGP hoặc Local network gateway) | Prefix on-premises, next hop **Virtual network gateway** |
+| **Service endpoint** | Prefix của dịch vụ, next hop **VirtualNetworkServiceEndpoint** |
+| **Azure Route Server** | Prefix học được từ NVA qua BGP (xem phần Route Server) |
+
+## Các loại next hop của UDR
+
+| Next hop type | Ý nghĩa | Dùng khi |
+| --- | --- | --- |
+| **Virtual appliance** | Gửi tới một **địa chỉ IP private** (NVA hoặc Azure Firewall) | Ép traffic qua firewall/router |
+| **Virtual network gateway** | Gửi vào VPN/ExpressRoute gateway | Đưa một dải cụ thể sang on-premises |
+| **Virtual network** | Giữ đường đi nội bộ VNet | Tạo **ngoại lệ** cho dải con khi route rộng hơn trỏ đi chỗ khác |
+| **Internet** | Ra Internet trực tiếp | Cho một dải cụ thể ra thẳng Internet (bỏ qua firewall) |
+| **None** | **Bỏ gói tin** (blackhole) | Chặn hoàn toàn một dải đích |
+
+## Cách Azure chọn route (rất quan trọng)
+
+Với mỗi gói tin, Azure làm theo thứ tự:
+
+1. **Longest prefix match:** chọn route có **prefix dài nhất** khớp với IP đích (`/24` thắng `/16`, `/32` thắng tất cả).
+2. Nếu **cùng độ dài prefix**, ưu tiên: **UDR > BGP > System route**.
+
+```
+Đích 10.30.3.4, các route khả dụng:
+  0.0.0.0/0       → Internet            (/0,  ngắn nhất)
+  10.30.0.0/16    → Virtual network     (/16, system)
+  10.30.3.0/24    → Virtual appliance   (/24, UDR)    ← THẮNG (dài nhất)
+```
+
+> Tạo UDR **trùng prefix** với system route (ví dụ `0.0.0.0/0`) thì UDR **thay thế** route mặc định, và route mặc định đó hiện trạng thái **Invalid** trong Effective routes.
+
+## Thành phần và cách gắn
+
+- **Route table** là tài nguyên riêng, chứa nhiều route. Mỗi route gồm: **Name**, **Address prefix** (CIDR hoặc service tag), **Next hop type**, **Next hop IP** (nếu là Virtual appliance).
+- **Gắn vào subnet**, không gắn vào VNet hay NIC. Một subnet chỉ có **một** route table; một route table gắn được **nhiều** subnet.
+- Route table phải cùng **region** và **subscription** với VNet chứa subnet.
+- **Propagate gateway routes** (CLI: `--disable-bgp-route-propagation`):
+  - **Yes** (mặc định): route học qua BGP từ VPN/ExpressRoute/Route Server **vẫn được thêm** vào subnet.
+  - **No**: các route BGP **bị chặn**, subnet chỉ dùng system route và UDR. Dùng khi muốn đảm bảo UDR (ví dụ `0.0.0.0/0` → firewall) không bị route BGP ghi đè.
+- Address prefix có thể là **service tag** (ví dụ `Storage`, `Sql`), tiện cho việc cho một dịch vụ Azure đi thẳng Internet hoặc qua firewall.
+- Giới hạn tham khảo: khoảng **400 route/bảng** (có thể nâng) và **200 bảng/region/subscription**. Đối chiếu trang *Azure limits*.
+
+## Virtual appliance (NVA) và các điều kiện để chạy được
+
+Khi next hop là **Virtual appliance** (một VM làm router/firewall), phải đủ các điều kiện sau, thiếu một cái là traffic **rớt**:
+
+1. **Bật IP forwarding trên NIC của NVA** (ở Azure): `az network nic update --ip-forwarding true`. Nếu không, Azure sẽ bỏ gói tin có IP đích không phải của NIC.
+2. **Bật IP forwarding trong hệ điều hành** (Linux): `sysctl -w net.ipv4.ip_forward=1`.
+3. **NVA phải nằm ở subnet khác** với subnet có UDR trỏ tới nó (nếu cùng subnet, gói tin dễ bị lặp vòng).
+4. **Đường về cũng phải đi qua NVA**, nếu không sẽ bị **asymmetric routing** (đi qua NVA, về đường khác, firewall stateful sẽ thả gói). Thường phải tạo UDR cho cả hai phía.
+5. **NSG** của hai subnet và của NVA phải cho phép traffic đi qua.
+6. Muốn NVA ra Internet cho các VM phía sau, NVA cần **SNAT** (Linux: `iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE`).
+7. Với **Azure Firewall**: dùng subnet `AzureFirewallSubnet`, next hop là **Private IP của firewall**, không cần tự bật forwarding.
+8. Muốn NVA **chịu lỗi (HA)**: đặt sau **Standard Load Balancer (internal) với HA ports**, next hop trỏ tới **IP frontend của LB**. Hoặc dùng **Route Server + BGP** (phần sau).
+
+## Các tình huống điển hình
+
+| Tình huống | UDR cần tạo |
+| --- | --- |
+| **Ép traffic ra Internet qua firewall** (force tunneling) | Gắn vào subnet workload: `0.0.0.0/0` → Virtual appliance (IP firewall) |
+| **Spoke ↔ spoke qua hub** (peering **không transitive**) | Ở mỗi spoke: prefix spoke kia → Virtual appliance (IP firewall ở hub). Peering ở hub cần bật *Allow forwarded traffic* |
+| **Chặn Internet** cho một subnet | `0.0.0.0/0` → **None** (rồi mở ngoại lệ cho các dải cần thiết) |
+| **Đưa một dải cụ thể sang on-premises** | Prefix on-prem → Virtual network gateway |
+| **Cho dịch vụ Azure đi thẳng, phần còn lại qua firewall** | `Storage` (service tag) → Internet, `0.0.0.0/0` → firewall |
+
+Ví dụ hub-spoke (peering không transitive, nên cần UDR):
+
+```
+ spoke1 (10.1.0.0/16)        hub (10.0.0.0/16)         spoke2 (10.2.0.0/16)
+ ┌──────────────┐          ┌──────────────────┐        ┌──────────────┐
+ │ vm1 10.1.0.4 │◄─peer──►│ Firewall 10.0.0.4│◄─peer─►│ vm2 10.2.0.4 │
+ └──────────────┘          └──────────────────┘        └──────────────┘
+ rt-spoke1:  10.2.0.0/16 → Virtual appliance 10.0.0.4
+ rt-spoke2:  10.1.0.0/16 → Virtual appliance 10.0.0.4
+```
+
+Nếu không có hai route trên, vm1 không tới được vm2 vì peering giữa spoke1 và spoke2 không tồn tại (không bắc cầu qua hub).
+
+## Kiểm tra và xử lý sự cố
+
+| Công cụ | Cách dùng |
+| --- | --- |
+| **Effective routes** | Portal: **VM → Networking → NIC → Help → Effective routes**. CLI: `az network nic show-effective-route-table -g $RG -n <nic> -o table`. Xem route nào **Active**, route nào **Invalid**, nguồn là Default/User/Virtual network gateway |
+| **Next hop** (Network Watcher) | Nhập IP nguồn và đích, Azure cho biết next hop thực tế. CLI: `az network watcher show-next-hop -g $RG --vm <vm> --source-ip <ip> --dest-ip <ip>` |
+| **Traceroute** | Trên VM: `traceroute -n <ip đích>` (cần cài), thấy chặng đầu là IP NVA là đúng |
+| **NSG flow log / IP flow verify** | Kiểm tra NSG có chặn traffic sau khi qua NVA không |
+
+Lỗi hay gặp:
+
+| Hiện tượng | Nguyên nhân thường gặp |
+| --- | --- |
+| UDR đã tạo nhưng không có tác dụng | Chưa **gắn vào subnet**; hoặc có route **cụ thể hơn** thắng; hoặc đang xem sai NIC |
+| Sau khi trỏ `0.0.0.0/0` sang NVA, mất Internet | NVA chưa bật **forwarding** hoặc chưa **SNAT**; NSG chặn; NVA không có đường ra |
+| Chỉ một chiều thông, chiều ngược lại không | **Asymmetric routing**: thiếu UDR cho đường về |
+| Ping được nhưng TCP không | Firewall stateful thấy gói về qua đường khác, hoặc NSG chặn |
+| Route BGP ghi đè mong muốn | Đặt **Propagate gateway routes = No** hoặc dùng prefix dài hơn trong UDR |
+| Lỗi khi tạo `0.0.0.0/0` trên **GatewaySubnet** | Không nên gắn route `0.0.0.0/0` vào GatewaySubnet (gateway có thể mất kết nối) |
+
+Lưu ý khác: lưu lượng quản lý của nền tảng tới `168.63.129.16` (DNS, health probe, VM agent) **không bị UDR ảnh hưởng**, nên Run command vẫn chạy được dù đã chặn Internet.
+
+## Tạo bằng Azure CLI (mẫu)
+
+```bash
+# Tạo route table, thêm route, gắn vào subnet
+az network route-table create -g $RG -n rt-client -l $LOC
+az network route-table route create -g $RG --route-table-name rt-client -n to-server \
+  --address-prefix 10.30.3.0/24 --next-hop-type VirtualAppliance --next-hop-ip-address 10.30.2.4
+az network vnet subnet update -g $RG --vnet-name vnet-rt -n snet-client --route-table rt-client
+
+# Chặn một dải đích
+az network route-table route create -g $RG --route-table-name rt-client -n block-x \
+  --address-prefix 203.0.113.0/24 --next-hop-type None
+
+# Tắt route học từ BGP
+az network route-table update -g $RG -n rt-client --disable-bgp-route-propagation true
+
+# Kiểm tra
+az network nic show-effective-route-table -g $RG -n vm-clientVMNic -o table
+az network watcher show-next-hop -g $RG --vm vm-client --source-ip 10.30.1.4 --dest-ip 10.30.3.4
+
+# Gỡ khỏi subnet
+az network vnet subnet update -g $RG --vnet-name vnet-rt -n snet-client --remove routeTable
+```
+
+## Bài tập Route Table
+
+### Bài RT-1. Ép traffic đi qua NVA (Linux router)
+
+**Mục tiêu:** hiểu UDR, next hop Virtual appliance, IP forwarding và đường về.
+
+**Chi phí:** 3 VM B1s + 3 Public IP, làm 1 đến 2 giờ khoảng **$0.1 đến $0.3**. Xoá resource group khi xong.
+
+```
+ snet-client 10.30.1.0/24     snet-nva 10.30.2.0/24      snet-server 10.30.3.0/24
+ ┌──────────────┐ rt-client  ┌───────────────────┐ rt-server ┌───────────────┐
+ │ vm-client    ├───────────►│ vm-nva 10.30.2.4  │◄──────────┤ vm-server     │
+ │ 10.30.1.4    │ 10.30.3.0/24│ (ip_forward = 1) │ 10.30.1.0/24│ 10.30.3.4    │
+ └──────────────┘            └───────────────────┘           └───────────────┘
+```
+
+**Yêu cầu:**
+
+1. Tạo VNet `vnet-rt` `10.30.0.0/16` với 3 subnet như sơ đồ.
+2. Tạo 3 VM Ubuntu, mỗi VM có Public IP Standard (để ra Internet cài gói), `--nsg-rule NONE`.
+3. Trước khi có UDR: từ `vm-client` chạy `traceroute -n 10.30.3.4` và ghi lại đường đi (đi thẳng, chỉ 1 hop).
+4. Bật **IP forwarding** trên NIC của `vm-nva` và trong hệ điều hành.
+5. Tạo `rt-client` (`10.30.3.0/24` → Virtual appliance `10.30.2.4`) gắn vào `snet-client`, và `rt-server` (`10.30.1.0/24` → Virtual appliance `10.30.2.4`) gắn vào `snet-server`.
+6. Chạy lại `traceroute`: phải thấy hop đầu tiên là `10.30.2.4`.
+7. Xem **Effective routes** của NIC `vm-client`: có dòng source **User**, prefix `10.30.3.0/24`, next hop type **Virtual appliance**.
+8. **Phá thử:** tắt `ip_forward` trong OS của NVA, `ping 10.30.3.4` phải **thất bại**. Bật lại thì thông. Sau đó xoá `rt-server` khỏi `snet-server` và quan sát (đường về không qua NVA).
+
+**Gợi ý lệnh:**
+
+```bash
+RG=rg-rt; LOC=indonesiacentral
+az group create -n $RG -l $LOC
+az network vnet create -g $RG -n vnet-rt --address-prefixes 10.30.0.0/16 \
+  --subnet-name snet-client --subnet-prefixes 10.30.1.0/24
+az network vnet subnet create -g $RG --vnet-name vnet-rt -n snet-nva    --address-prefixes 10.30.2.0/24
+az network vnet subnet create -g $RG --vnet-name vnet-rt -n snet-server --address-prefixes 10.30.3.0/24
+
+for X in client:snet-client nva:snet-nva server:snet-server; do
+  az vm create -g $RG -n vm-${X%%:*} --image Ubuntu2204 --size Standard_B1s \
+    --vnet-name vnet-rt --subnet ${X##*:} --public-ip-sku Standard --nsg-rule NONE \
+    --admin-username azureuser --generate-ssh-keys
+done
+
+# IP forwarding trên NIC của NVA (NIC mặc định tên vm-nvaVMNic) và trong OS
+az network nic update -g $RG -n vm-nvaVMNic --ip-forwarding true
+az vm run-command invoke -g $RG -n vm-nva --command-id RunShellScript \
+  --scripts "sysctl -w net.ipv4.ip_forward=1"
+
+# Cài traceroute trên client rồi kiểm tra
+az vm run-command invoke -g $RG -n vm-client --command-id RunShellScript \
+  --scripts "apt-get install -y traceroute >/dev/null; traceroute -n -m 4 10.30.3.4"
+```
+
+> Dùng `run-command` thay cho SSH nên không cần mở cổng 22. Nếu traceroute không hiện hop NVA thì kiểm tra lại bước forwarding và việc UDR đã **gắn đúng subnet** chưa.
+
+**Câu hỏi suy nghĩ:**
+
+- Vì sao phải có route ở **cả hai** phía (`rt-client` và `rt-server`)?
+- Nếu đặt NVA cùng subnet với `vm-client` thì chuyện gì có thể xảy ra?
+- NSG nào cần cho phép traffic để bài chạy được?
+
+### Bài RT-2. Chặn Internet bằng next hop None và longest prefix match
+
+**Mục tiêu:** thấy rõ **None**, **longest prefix match** và trạng thái **Invalid** của system route.
+
+**Chi phí:** 1 VM B1s + Public IP, dưới **$0.1**.
+
+**Yêu cầu:**
+
+1. Dùng `vm-client` (hoặc tạo VM mới) có Public IP. Kiểm tra Internet đang thông: `curl -s -m 5 ifconfig.me` trả về một IP.
+2. Tạo route table `rt-block` với route `0.0.0.0/0` → **None**, gắn vào subnet của VM.
+3. Chạy lại `curl -s -m 5 ifconfig.me`: phải **timeout** (không có kết quả). Xem **Effective routes**: route system `0.0.0.0/0 → Internet` chuyển sang **Invalid**, route User `0.0.0.0/0 → None` là **Active**.
+4. Thêm ngoại lệ: route `1.1.1.1/32` → **Internet**. Chạy `curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://1.1.1.1`: phải ra mã HTTP (ví dụ 301). Còn `ifconfig.me` vẫn timeout.
+5. Dùng **Network Watcher → Next hop** (hoặc `az network watcher show-next-hop`) với đích `1.1.1.1` và đích `8.8.8.8`, so sánh kết quả (Internet và None).
+6. Kiểm tra `az vm run-command invoke` **vẫn chạy được** dù đã chặn Internet. Giải thích vì sao.
+7. Dọn dẹp: xoá route table khỏi subnet và xoá resource group.
+
+**Gợi ý lệnh:**
+
+```bash
+az network route-table create -g $RG -n rt-block
+az network route-table route create -g $RG --route-table-name rt-block -n deny-all \
+  --address-prefix 0.0.0.0/0 --next-hop-type None
+az network vnet subnet update -g $RG --vnet-name vnet-rt -n snet-client --route-table rt-block
+
+az vm run-command invoke -g $RG -n vm-client --command-id RunShellScript \
+  --scripts "curl -s -m 5 ifconfig.me || echo BLOCKED"
+
+az network route-table route create -g $RG --route-table-name rt-block -n allow-1111 \
+  --address-prefix 1.1.1.1/32 --next-hop-type Internet
+az vm run-command invoke -g $RG -n vm-client --command-id RunShellScript \
+  --scripts "curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://1.1.1.1; curl -s -m 5 ifconfig.me || echo BLOCKED"
+
+az network nic show-effective-route-table -g $RG -n vm-clientVMNic -o table
+```
+
+**Câu hỏi suy nghĩ:**
+
+- Vì sao `1.1.1.1/32` thắng `0.0.0.0/0` dù cả hai đều khớp?
+- Nếu thay `None` bằng NVA có SNAT thì kết quả của `ifconfig.me` là IP nào?
+- Route `None` khác NSG deny ở chỗ nào (tầng nào, ảnh hưởng gì đến traffic nội bộ VNet)?
+
+## Tóm tắt nhanh Route Table
+
+- **System route** có sẵn; **UDR** gắn vào **subnet** để đổi đường đi.
+- Chọn route theo **longest prefix**, bằng nhau thì **UDR > BGP > System**.
+- Next hop: **Virtual appliance** (cần IP forwarding), **Virtual network gateway**, **Virtual network**, **Internet**, **None**.
+- NVA cần: forwarding ở NIC **và** OS, subnet riêng, đường về đối xứng, SNAT khi cần ra Internet.
+- Kiểm tra bằng **Effective routes** và **Network Watcher → Next hop**.
+- Peering **không transitive**: spoke ↔ spoke phải có UDR qua hub.
+
+---
+
+# Azure Route Server
+
+> Phần này tổng hợp từ kiến thức về Azure, không lấy từ slide. Giá, giới hạn và tính năng thay đổi theo thời gian (nhiều tuỳ chọn mới), hãy đối chiếu tài liệu chính thức. Các lệnh trong bài tập **chưa được chạy thử**.
+
+## Tổng quan
+
+- **Azure Route Server** là dịch vụ do Azure quản lý, cho phép **NVA** (router/firewall/SD-WAN) trao đổi route với mạng ảo Azure bằng giao thức **BGP**.
+- Không có Route Server thì mỗi lần NVA thay đổi (thêm mạng mới, NVA chết) bạn phải **sửa UDR bằng tay**. Có Route Server thì NVA **tự quảng bá route**, Azure **tự cập nhật bảng định tuyến** của mọi VM trong VNet.
+- Route Server chỉ làm **control plane** (trao đổi thông tin route). **Dữ liệu (data plane) không đi qua Route Server**: VM gửi thẳng tới NVA, nên không bị nghẽn cổ chai.
+
+> Ví von: UDR giống **tự đi dán biển chỉ đường** (NVA đổi chỗ phải đi dán lại). Route Server giống **ứng dụng bản đồ tự cập nhật**: NVA báo "tôi đang phụ trách khu 10.99.0.0/16", mọi xe tự đổi đường, NVA hỏng thì tự chuyển hướng.
+
+## Cách hoạt động
+
+```
+              BGP (eBGP, multihop)
+  vm-nva  ◄─────────────────────────►  Route Server (ASN 65515, 2 instance)
+ (ASN 65001)   NVA quảng bá 10.99.0.0/16       │
+     ▲                                          │ Azure "lập trình" route vào
+     │ dữ liệu đi thẳng tới NVA                 ▼ mọi NIC trong VNet
+  vm-test ─────────────────────────────  10.99.0.0/16 → next hop = IP của NVA
+```
+
+1. Route Server nằm trong subnet riêng `RouteServerSubnet`, có **2 địa chỉ IP** (hai instance để HA) và ASN cố định **65515**.
+2. Bạn tạo **BGP peer** trên Route Server trỏ tới **IP và ASN của NVA**.
+3. NVA mở phiên **eBGP** tới **cả hai IP** của Route Server (phải bật **ebgp-multihop** vì không nằm cùng subnet).
+4. NVA **quảng bá prefix** của nó (ví dụ mạng SD-WAN, mạng chi nhánh). Route Server **đẩy các prefix đó vào bảng định tuyến của mọi VM** trong VNet với next hop là IP của NVA.
+5. Ngược lại, Route Server **quảng bá cho NVA** address space của VNet (và các mạng khác nó biết), nên NVA biết đường về các VM.
+6. NVA hỏng hoặc rút route (BGP ngắt) thì route **tự biến mất** khỏi VM sau thời gian hold timer.
+
+## Yêu cầu và giá trị cố định
+
+| Mục | Giá trị |
+| --- | --- |
+| Subnet | Tên đúng **`RouteServerSubnet`**, tối thiểu **/27** (đề xuất /26 nếu có thể mở rộng) |
+| ASN của Route Server | **65515** (cố định, không đổi được) |
+| ASN của NVA | Số bất kỳ **không thuộc dải Azure dành riêng** (không dùng 65515 đến 65520, 8074, 8075, 12076 và một số dải đặc biệt) |
+| Số peer | Có giới hạn (khoảng vài chục), mỗi peer có giới hạn số route quảng bá (khoảng 1000). Đối chiếu tài liệu |
+| Public IP | Cần **Public IP Standard** cho quản lý (bản mới có thể không bắt buộc, kiểm tra khi tạo) |
+| NSG/UDR trên `RouteServerSubnet` | **Không hỗ trợ**, đừng gắn |
+| Giao thức | **BGP**, eBGP với **multihop** |
+| NVA | Phải hỗ trợ BGP (FRR, BIRD, Cisco, Palo Alto, Fortinet...) và cần bật **IP forwarding** như phần Route Table |
+
+## Các thành phần và thuật ngữ
+
+| Thành phần | Ý nghĩa |
+| --- | --- |
+| **Route Server** | Tài nguyên chính, nằm trong `RouteServerSubnet` |
+| **Peer IPs** | Hai IP (instance) của Route Server trong `RouteServerSubnet`, NVA phải peer với **cả hai** |
+| **BGP peer (peering)** | Khai báo trên Route Server: tên, **IP của NVA**, **ASN của NVA** |
+| **Learned routes** | Route mà Route Server **học được từ NVA** |
+| **Advertised routes** | Route mà Route Server **quảng bá cho NVA** |
+| **Branch-to-branch** | Tuỳ chọn cho phép Route Server trao đổi route giữa **VPN gateway, ExpressRoute gateway và NVA** (cho phép các chi nhánh nói chuyện với nhau qua Azure). Mặc định tắt |
+| **Hold/keepalive timer** | Mặc định Azure dùng keepalive 60 giây và hold 180 giây, nên NVA chết thì khoảng 3 phút sau route mới mất |
+
+## Chọn route khi có nhiều nguồn
+
+Bảng định tuyến của VM có thể có route từ **nhiều nguồn**. Quy tắc giống Route Table:
+
+1. **Longest prefix** thắng trước.
+2. Cùng prefix: **UDR > BGP (Route Server, gateway) > System**.
+3. Nếu Route Server nhận **cùng một prefix từ nhiều NVA**:
+   - **AS-path ngắn hơn** thì được ưu tiên.
+   - **AS-path bằng nhau** thì Azure thường lập trình **ECMP** (chia tải giữa nhiều next hop).
+
+Trong **Effective routes**, route học từ Route Server hiện với **Source = Virtual network gateway** và **Next hop IP = IP của NVA**.
+
+## Khi nào dùng Route Server
+
+| Tình huống | Vì sao Route Server hợp |
+| --- | --- |
+| **SD-WAN hoặc firewall NVA** cần quảng bá nhiều mạng chi nhánh vào Azure | Không phải duy trì hàng chục UDR |
+| **NVA HA** (active/active hoặc active/standby) | NVA chết thì BGP rút route, VM tự chuyển sang NVA còn lại |
+| **Hub-spoke lớn** | Spoke ở VNet peering nhận route tự động (xem dưới), không cần UDR cho từng spoke |
+| **ExpressRoute ↔ VPN transit** | Bật **branch-to-branch** để hai loại kết nối trao đổi route với nhau |
+| **Giảm lỗi vận hành** | Route luôn khớp trạng thái thật của NVA |
+
+**Không cần Route Server** nếu chỉ có vài route tĩnh, ít thay đổi (UDR đủ và rẻ hơn), hoặc dùng Azure Firewall (không nói BGP).
+
+Với **VNet peering**: ở hub bật *Allow gateway transit*, ở spoke bật *Use remote gateway or Route Server* thì spoke cũng nhận route từ Route Server (tương tự cách nhận route từ VPN gateway).
+
+## So sánh Route Table (UDR) và Route Server
+
+| | **Route Table (UDR)** | **Route Server** |
+| --- | --- | --- |
+| Cách tạo route | **Thủ công**, tĩnh | **Động**, học qua BGP từ NVA |
+| NVA đổi hoặc hỏng | Phải **sửa tay** | **Tự cập nhật** |
+| Phạm vi | Chỉ **subnet được gắn** | **Mọi VM** trong VNet (và spoke qua peering) |
+| Chi phí | **Miễn phí** | **Tính tiền theo giờ** (khoảng $330/tháng, đối chiếu trang giá) |
+| Yêu cầu NVA | Không | NVA phải hỗ trợ **BGP** |
+| Độ phức tạp | Thấp | Cao hơn (BGP, ASN) |
+| Ưu tiên khi trùng prefix | **Cao hơn** | Thấp hơn UDR |
+
+Hai thứ **dùng được cùng nhau**: Route Server lo route động, UDR dùng để **ghi đè** những chỗ cần cố định.
+
+## Chi phí và hạn chế
+
+- Tính **theo giờ** từ lúc tạo (khoảng **$0.4 đến $0.5/giờ**, tức khoảng **$330/tháng**) cộng Public IP và VM NVA. Làm lab xong phải **xoá**.
+- Tạo mất **khoảng 10 đến 20 phút** (đôi khi hơn).
+- Route Server **không chuyển dữ liệu**. Nếu NVA chết mà BGP chưa ngắt thì traffic vẫn bị gửi vào NVA chết trong lúc hold timer chưa hết (khoảng 3 phút).
+- Không có NSG/UDR trên `RouteServerSubnet`; NVA không được nằm trong subnet này.
+- Có giới hạn số peer, số route và kích thước dải; đối chiếu *Azure limits*.
+
+## Tạo bằng Azure CLI (mẫu)
+
+```bash
+# Subnet bắt buộc tên RouteServerSubnet
+az network vnet subnet create -g $RG --vnet-name vnet-rs -n RouteServerSubnet --address-prefixes 10.40.0.0/27
+
+az network public-ip create -g $RG -n pip-rs --sku Standard --allocation-method Static
+SUBNET_ID=$(az network vnet subnet show -g $RG --vnet-name vnet-rs -n RouteServerSubnet --query id -o tsv)
+az network routeserver create -g $RG -n rs-lab -l $LOC --hosted-subnet $SUBNET_ID --public-ip-address pip-rs
+
+# Lấy ASN và 2 peer IP của Route Server
+az network routeserver show -g $RG -n rs-lab --query "{asn:virtualRouterAsn, ips:virtualRouterIps}" -o jsonc
+
+# Khai báo peer là NVA (IP private và ASN của NVA)
+az network routeserver peering create -g $RG --routeserver rs-lab -n peer-nva1 \
+  --peer-ip 10.40.1.4 --peer-asn 65001
+
+# Xem route
+az network routeserver peering list-learned-routes     -g $RG --routeserver rs-lab -n peer-nva1
+az network routeserver peering list-advertised-routes  -g $RG --routeserver rs-lab -n peer-nva1
+
+# Bật branch-to-branch (nếu có VPN/ExpressRoute gateway)
+az network routeserver update -g $RG -n rs-lab --allow-b2b-traffic true
+```
+
+## Cấu hình NVA mẫu (Ubuntu + FRR)
+
+FRR là phần mềm router mã nguồn mở, dùng để mô phỏng NVA:
+
+```bash
+apt-get update -y && apt-get install -y frr
+sed -i 's/^bgpd=no/bgpd=yes/' /etc/frr/daemons
+sysctl -w net.ipv4.ip_forward=1
+# Tạo mạng giả 10.99.0.0/16 để quảng bá (interface dummy)
+ip link add dummy0 type dummy; ip addr add 10.99.0.1/16 dev dummy0; ip link set dummy0 up
+systemctl restart frr; sleep 5
+
+vtysh -c 'configure terminal' \
+  -c 'router bgp 65001' \
+  -c 'no bgp ebgp-requires-policy' \
+  -c 'neighbor 10.40.0.4 remote-as 65515' -c 'neighbor 10.40.0.4 ebgp-multihop 255' \
+  -c 'neighbor 10.40.0.5 remote-as 65515' -c 'neighbor 10.40.0.5 ebgp-multihop 255' \
+  -c 'address-family ipv4 unicast' -c 'network 10.99.0.0/16' \
+  -c 'end' -c 'write memory'
+vtysh -c 'show ip bgp summary'
+```
+
+Giải thích các dòng quan trọng:
+
+| Dòng | Ý nghĩa |
+| --- | --- |
+| `remote-as 65515` | ASN của Route Server |
+| `ebgp-multihop 255` | Bắt buộc, vì Route Server không nằm trong cùng subnet với NVA |
+| `no bgp ebgp-requires-policy` | FRR mới mặc định **không trao đổi route** nếu eBGP chưa có route-map, dòng này tắt yêu cầu đó (thiếu là BGP lên nhưng không có route) |
+| `network 10.99.0.0/16` | Prefix quảng bá, phải có sẵn trong bảng route của NVA (nhờ interface `dummy0`) |
+| IP `10.40.0.4`, `10.40.0.5` | **Hai peer IP của Route Server** (lấy từ `virtualRouterIps`), có thể khác với ví dụ này |
+
+> Interface `dummy0` **không bền** qua khởi động lại VM. Reboot thì phải tạo lại.
+
+## Bài tập Route Server
+
+### Bài RS-1. Dựng Route Server, peer với NVA và xem route tự xuất hiện
+
+**Mục tiêu:** hiểu luồng BGP giữa NVA và Route Server, và cách VM tự học route.
+
+**Chi phí:** Route Server khoảng **$0.45/giờ**, 2 VM B1s, Public IP. Làm 2 giờ khoảng **$1**. **Xoá ngay khi xong.**
+
+```
+ vnet-rs 10.40.0.0/16
+ ├─ RouteServerSubnet 10.40.0.0/27   (Route Server: 10.40.0.4, 10.40.0.5, ASN 65515)
+ ├─ snet-nva          10.40.1.0/24   (vm-nva1, ASN 65001, quảng bá 10.99.0.0/16)
+ └─ snet-vm           10.40.2.0/24   (vm-test, chỉ dùng để quan sát route)
+```
+
+**Yêu cầu:**
+
+1. Tạo VNet `vnet-rs` với `RouteServerSubnet` (`/27`), `snet-nva`, `snet-vm`.
+2. Tạo Route Server `rs-lab` (kèm Public IP Standard). Chờ tạo xong, ghi lại **ASN** và **hai peer IP**.
+3. Tạo `vm-nva1` (Ubuntu) trong `snet-nva` và `vm-test` trong `snet-vm`. Bật **IP forwarding** trên NIC của `vm-nva1`.
+4. **Trước khi peer:** xem **Effective routes** của NIC `vm-test`: **chưa có** prefix `10.99.0.0/16`.
+5. Cài **FRR** trên `vm-nva1` theo mẫu (ASN 65001, quảng bá `10.99.0.0/16`, đúng hai peer IP của bạn).
+6. Tạo **BGP peer** `peer-nva1` trên Route Server với IP `vm-nva1` và ASN `65001`.
+7. Kiểm tra phiên BGP: `vtysh -c 'show ip bgp summary'` trên NVA phải ra trạng thái **Established** (cả hai neighbor). Chạy `list-learned-routes` trên Route Server: phải thấy `10.99.0.0/16`.
+8. Xem lại **Effective routes** của `vm-test`: có dòng `10.99.0.0/16`, **Source = Virtual network gateway**, **Next hop IP = IP của vm-nva1**.
+9. Từ `vm-test` chạy `ping -c 3 10.99.0.1` (địa chỉ gán trên `dummy0`), phải có trả lời.
+10. **Mô phỏng sự cố:** trên NVA chạy `systemctl stop frr`. Chờ khoảng **3 phút** rồi xem lại Effective routes: route `10.99.0.0/16` **biến mất**. Bật lại `systemctl start frr`, route trở lại. Ghi nhận thời gian.
+11. Dọn dẹp: xoá resource group.
+
+**Gợi ý lệnh:**
+
+```bash
+RG=rg-rs; LOC=indonesiacentral
+az group create -n $RG -l $LOC
+az network vnet create -g $RG -n vnet-rs --address-prefixes 10.40.0.0/16 \
+  --subnet-name RouteServerSubnet --subnet-prefixes 10.40.0.0/27
+az network vnet subnet create -g $RG --vnet-name vnet-rs -n snet-nva --address-prefixes 10.40.1.0/24
+az network vnet subnet create -g $RG --vnet-name vnet-rs -n snet-vm  --address-prefixes 10.40.2.0/24
+
+az network public-ip create -g $RG -n pip-rs --sku Standard --allocation-method Static
+SUBNET_ID=$(az network vnet subnet show -g $RG --vnet-name vnet-rs -n RouteServerSubnet --query id -o tsv)
+az network routeserver create -g $RG -n rs-lab -l $LOC --hosted-subnet $SUBNET_ID --public-ip-address pip-rs
+az network routeserver show -g $RG -n rs-lab --query "{asn:virtualRouterAsn, ips:virtualRouterIps}" -o jsonc
+
+az vm create -g $RG -n vm-nva1 --image Ubuntu2204 --size Standard_B1s --vnet-name vnet-rs --subnet snet-nva \
+  --public-ip-sku Standard --nsg-rule NONE --admin-username azureuser --generate-ssh-keys
+az vm create -g $RG -n vm-test --image Ubuntu2204 --size Standard_B1s --vnet-name vnet-rs --subnet snet-vm \
+  --public-ip-sku Standard --nsg-rule NONE --admin-username azureuser --generate-ssh-keys
+az network nic update -g $RG -n vm-nva1VMNic --ip-forwarding true
+
+NVA_IP=$(az vm show -d -g $RG -n vm-nva1 --query privateIps -o tsv)
+az network routeserver peering create -g $RG --routeserver rs-lab -n peer-nva1 --peer-ip $NVA_IP --peer-asn 65001
+
+az network nic show-effective-route-table -g $RG -n vm-testVMNic -o table
+```
+
+Chạy script FRR trên NVA bằng Run command (lưu phần "Cấu hình NVA mẫu" thành file `nva1.sh`, sửa đúng peer IP):
+
+```bash
+az vm run-command invoke -g $RG -n vm-nva1 --command-id RunShellScript --scripts @nva1.sh
+```
+
+**Câu hỏi suy nghĩ:**
+
+- Vì sao NVA phải peer với **cả hai** IP của Route Server?
+- Vì sao cần `ebgp-multihop`?
+- Route học từ NVA có tác dụng với `vm-test` dù `vm-test` **không nằm cùng subnet** với NVA. Vì sao?
+- Nếu bạn tạo thêm UDR `10.99.0.0/16 → None` gắn vào `snet-vm`, route nào thắng?
+
+### Bài RS-2. Hai NVA: ECMP, AS-path prepend và failover
+
+**Mục tiêu:** hiểu cách Route Server chọn route khi có nhiều NVA, và failover bằng BGP.
+
+**Chi phí:** như RS-1 cộng thêm 1 VM, khoảng **$1.2** cho 2 đến 3 giờ. Làm tiếp trên hạ tầng của RS-1.
+
+**Yêu cầu:**
+
+1. Tạo thêm `vm-nva2` trong `snet-nva`, bật IP forwarding trên NIC, cài FRR với **ASN 65002**, cũng quảng bá `10.99.0.0/16` (dùng IP khác trên dummy, ví dụ `10.99.0.2/16`). Tạo peer `peer-nva2` trên Route Server.
+2. Xem **Effective routes** của `vm-test`: prefix `10.99.0.0/16` phải có **hai next hop** (IP của nva1 và nva2), tức **ECMP**.
+3. Trên `vm-nva2` cấu hình **AS-path prepend** để route của nva2 kém ưu tiên hơn:
+
+   ```
+   route-map PREPEND permit 10
+    set as-path prepend 65002 65002
+   router bgp 65002
+    address-family ipv4 unicast
+     neighbor 10.40.0.4 route-map PREPEND out
+     neighbor 10.40.0.5 route-map PREPEND out
+   ```
+
+   Sau khi áp dụng (có thể cần `clear ip bgp * out` hoặc đợi), Effective routes chỉ còn **một next hop** là nva1.
+4. **Failover:** `systemctl stop frr` trên `vm-nva1`. Chờ khoảng 3 phút, route chuyển sang nva2.
+5. Bật lại FRR trên nva1: route quay về nva1 (AS-path ngắn hơn).
+6. **Thêm UDR:** tạo route table `10.99.0.0/16` → Virtual appliance (IP nva2) gắn vào `snet-vm`. Quan sát: UDR **thắng** route BGP cùng prefix. Gỡ UDR sau khi quan sát.
+7. Ghi lại một bảng: tình huống, route trong Effective routes, ai phục vụ traffic.
+8. Dọn dẹp: xoá resource group.
+
+**Câu hỏi suy nghĩ:**
+
+- ECMP giúp được gì và có rủi ro gì với firewall stateful (đường đi và đường về khác NVA)?
+- Prepend AS-path có tác dụng với route **đi vào VM** hay route **đi ra NVA**? Vì sao ở đây dùng `out` hướng về Route Server?
+- Nếu NVA chết mà BGP chưa ngắt (trong 3 phút hold timer), traffic ra sao, và cách giảm thời gian này là gì (gợi ý: BFD, timer ngắn hơn nếu NVA hỗ trợ)?
+- So với giải pháp **Standard Load Balancer (HA ports) + UDR**, ưu và nhược điểm của Route Server là gì?
+
+## Tóm tắt nhanh Route Server
+
+- **Route Server** = dịch vụ **BGP** của Azure: NVA **quảng bá route**, Azure **tự cập nhật** bảng route của **mọi VM** trong VNet.
+- Subnet bắt buộc **`RouteServerSubnet`** (≥ /27), ASN **65515**, có **2 IP**, NVA phải peer với **cả hai** và bật **ebgp-multihop**.
+- **Chỉ control plane**: dữ liệu đi thẳng VM → NVA, không qua Route Server.
+- Ưu tiên: **longest prefix**, rồi **UDR > BGP > System**; cùng prefix nhiều NVA thì **AS-path ngắn** thắng, bằng nhau thì **ECMP**.
+- NVA chết thì route biến mất sau hold timer (khoảng 3 phút).
+- **Tốn tiền theo giờ** (khoảng $330/tháng) nên lab xong phải **xoá**.
