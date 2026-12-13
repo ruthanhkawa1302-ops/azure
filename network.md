@@ -2561,7 +2561,13 @@ az vm run-command invoke -g $RG -n vm-client --command-id RunShellScript \
 
 - Vì sao phải có route ở **cả hai** phía (`rt-client` và `rt-server`)?
 - Nếu đặt NVA cùng subnet với `vm-client` thì chuyện gì có thể xảy ra?
+  - **Đáp án:** traffic **không thông**, không phải "vẫn chạy như cũ". Route table gắn vào **subnet** nên áp dụng cho **mọi VM trong subnet đó, kể cả chính NVA**. `rt-client` có route `10.30.3.0/24 → Virtual appliance` (IP của NVA). Khi `vm-client` gửi gói đến `10.30.3.4`, gói đến NVA, NVA định chuyển tiếp thì tra bảng route của **chính NIC nó**, thấy cùng route đó với next hop là **chính nó**. Gói bị gửi ngược lại cho chính NVA (lặp vòng) hoặc bị bỏ, và **không bao giờ tới `vm-server`**.
+  - Dấu hiệu: `ping` hoặc `traceroute` đến `10.30.3.4` bị timeout. Effective routes của NIC NVA cũng có UDR trỏ về chính nó.
+  - Cách đúng: đặt NVA ở subnet riêng (`snet-nva`) **không gắn** route table trỏ về nó, như sơ đồ bài. Nếu bắt buộc chung subnet thì phải tránh UDR áp lên NVA (ví dụ không dùng UDR cho prefix mà NVA cần đi tới), điều này rất khó nên không khuyến khích.
 - NSG nào cần cho phép traffic để bài chạy được?
+  - **Đáp án:** **không cần NSG nào** trong bài này. Các VM tạo với `--nsg-rule NONE` nên NIC và subnet **không có NSG**, và traffic nội bộ VNet (client ↔ NVA ↔ server) không bị lọc.
+  - Nếu về sau gắn NSG thì **rule mặc định** `AllowVnetInBound` / `AllowVnetOutBound` đã cho phép traffic trong VNet đi qua. Chỉ phải thêm rule khi có rule **Deny** tự tạo, lúc đó cần cho phép traffic ở NSG của `snet-nva` (vào NVA) và của `snet-server` (vào server).
+  - NSG và route table là hai việc khác nhau: route table chọn **đường đi**, NSG quyết định **cho qua hay chặn**.
 
 ### Bài RT-2. Chặn Internet bằng next hop None và longest prefix match
 
