@@ -2724,6 +2724,74 @@ Hai thứ **dùng được cùng nhau**: Route Server lo route động, UDR dùn
 - Không có NSG/UDR trên `RouteServerSubnet`; NVA không được nằm trong subnet này.
 - Có giới hạn số peer, số route và kích thước dải; đối chiếu *Azure limits*.
 
+## Tạo bằng Azure Portal (Create a Route Server)
+
+Tìm **Route Servers** trên Portal (hoặc *Network foundation → Route servers*) rồi chọn **Create**. Trang tạo có 3 tab: **Basics**, **Tags**, **Review + create**.
+
+**Làm trước:** tạo VNet và subnet tên đúng **`RouteServerSubnet`** (tối thiểu **/27**, không gắn NSG/UDR, không đặt VM khác vào). VNet phải **cùng region** với Route Server.
+
+### Tab Basics: giải thích từng ô
+
+| Ô | Ý nghĩa | Chọn trong lab (ví dụ) |
+| --- | --- | --- |
+| **Subscription** | Subscription tính tiền cho Route Server | `network_thanh` |
+| **Resource group** | Nhóm chứa tài nguyên, xoá nhóm là xoá hết (dọn lab dễ) | `bai11` |
+| **Name** | Tên Route Server, không đổi được sau khi tạo | `rs-lab` |
+| **Region** | Phải **trùng region với VNet** | `Indonesia Central` |
+| **Branch-to-branch** | Cho Route Server trao đổi route giữa **VPN gateway, ExpressRoute gateway và NVA** (xem bên dưới) | **Disabled** |
+| **Routing Preference** | Cách chọn route khi **cùng prefix** học từ nhiều nguồn (xem bên dưới) | Để mặc định **ExpressRoute** |
+| **Route Server capacity** | Số **routing infrastructure unit**: quyết định sức chịu tải (số VM trong VNet và các VNet peer) và tốc độ xử lý cập nhật route | Chọn mức **nhỏ nhất** (thường là 2) |
+| **Virtual network** | VNet chứa `RouteServerSubnet`. Sau khi chọn VNet, chọn đúng subnet `RouteServerSubnet` | `vnet-rs` |
+| **Public IP address** | **Create new** (tạo mới) hoặc **Use existing** (dùng IP Standard Static có sẵn) | Create new |
+| **Public IP address name** | Tên Public IP nếu chọn Create new | `pip-rs` |
+| **Public IP address SKU** | Cố định **Standard**, không đổi được | Standard |
+| **Assignment** | Cố định **Static**, không đổi được | Static |
+
+#### Branch-to-branch (Disabled / Enabled)
+
+- **Disabled** (mặc định): Route Server chỉ trao đổi route giữa **NVA ↔ VNet**. Route học từ VPN/ExpressRoute gateway **không** được đưa sang NVA và ngược lại.
+- **Enabled**: Route Server làm cầu nối cho phép **VPN gateway, ExpressRoute gateway và NVA** học route của nhau. Ví dụ chi nhánh nối VPN nói chuyện được với chi nhánh nối ExpressRoute thông qua Azure.
+- Chỉ có tác dụng khi trong VNet **có VPN hoặc ExpressRoute gateway**. Lab chỉ có NVA thì để **Disabled**.
+- Có thể **bật hoặc tắt sau** trong trang *Configuration* của Route Server.
+
+#### Routing Preference (ExpressRoute / VPN / ASPath)
+
+Quyết định **ưu tiên route nào** khi **cùng một prefix** được học từ nhiều nguồn khác nhau (ExpressRoute, VPN, NVA qua BGP):
+
+| Lựa chọn | Hành vi |
+| --- | --- |
+| **ExpressRoute** (mặc định) | Ưu tiên route học qua **ExpressRoute**, rồi mới tới VPN. Hợp khi ExpressRoute là đường chính, VPN dự phòng. Đúng như khung thông báo trên Portal: *"prefer ExpressRoute for the same prefixes advertised over ExpressRoute and VPN"* |
+| **VPN** | Ưu tiên route học qua **VPN** trước ExpressRoute |
+| **ASPath** | Không ưu tiên theo loại kết nối, mà chọn route có **AS-path ngắn nhất** (đi qua ít AS nhất). Nếu bằng nhau thì chia tải (ECMP) |
+
+Chỉ có ý nghĩa khi có **nhiều nguồn quảng bá cùng prefix**. Lab chỉ có một NVA thì chọn gì cũng **không khác biệt**.
+
+#### Route Server capacity
+
+- Là số **routing infrastructure unit** cấp cho Route Server. Nhiều unit hơn thì chịu được **nhiều VM hơn** trong VNet và các VNet peer, và xử lý cập nhật route tốt hơn.
+- Thêm unit thì **tốn thêm tiền** theo giờ. Lab nhỏ chọn mức thấp nhất.
+- Có thể đổi sau khi tạo. Giá trị tối thiểu, tối đa và số VM mỗi unit hỗ trợ thay đổi theo thời gian, hãy đối chiếu tài liệu *Azure Route Server scaling*.
+
+#### Public IP address
+
+- Route Server dùng Public IP **Standard, Static** cho mục đích **quản lý** (kết nối với control plane của Azure). **Không** dùng để nhận traffic từ Internet.
+- Chọn **Create new** là đơn giản nhất, nhập tên (ví dụ `pip-rs`). Public IP này tính tiền riêng.
+- Các ô **SKU** và **Assignment** bị khoá (mờ) vì Azure bắt buộc Standard và Static.
+
+### Sau khi bấm Review + create
+
+1. Kiểm tra lại, bấm **Create**. Việc tạo mất khoảng **10 đến 20 phút**. Tính tiền theo giờ ngay khi tạo (khoảng $330/tháng, xem mục *Chi phí*).
+2. Mở Route Server → **Overview** để lấy **ASN (65515)** và **hai Peer IP** (địa chỉ trong `RouteServerSubnet`). Cấu hình NVA phải peer với **cả hai** IP này.
+3. Vào mục **Peers** → **Add**:
+   - **Name**: tên peer (ví dụ `peer-nva1`).
+   - **ASN**: ASN của NVA (ví dụ `65001`, không dùng dải Azure dành riêng).
+   - **IPv4 Address**: IP private của NVA (ví dụ `10.40.1.4`).
+4. Cấu hình BGP trên NVA (xem mục *Cấu hình NVA mẫu (Ubuntu + FRR)*). Khi phiên BGP lên, mục **Peers** hiện *Learned routes* và *Advertised routes*.
+5. Kiểm tra **Effective routes** của NIC một VM trong VNet: phải thấy prefix NVA quảng bá, next hop là IP của NVA.
+6. Dọn dẹp ngay khi làm xong: xoá **resource group** (xoá Route Server trước nếu xoá lẻ).
+
+> Tên ô và vị trí mục trên Portal có thể thay đổi theo bản cập nhật (một số tuỳ chọn như *Routing Preference* và *capacity* là tính năng mới). Nếu giao diện khác thì đối chiếu tài liệu chính thức.
+
 ## Tạo bằng Azure CLI (mẫu)
 
 ```bash
@@ -2848,9 +2916,21 @@ az vm run-command invoke -g $RG -n vm-nva1 --command-id RunShellScript --scripts
 **Câu hỏi suy nghĩ:**
 
 - Vì sao NVA phải peer với **cả hai** IP của Route Server?
+  - **Đáp án:** Route Server chạy trên **hai instance** (hai IP, ví dụ `10.40.0.4` và `10.40.0.5`) để có tính sẵn sàng cao. Mỗi instance là một BGP speaker **độc lập**, và phiên BGP là **riêng cho từng instance**.
+  - Nếu NVA chỉ peer với một IP, khi instance đó bảo trì hoặc nâng cấp (Azure làm định kỳ), phiên rớt, route bị rút và traffic mất. Peer cả hai thì một instance ngừng, instance còn lại vẫn giữ route.
+  - Azure yêu cầu peer với **cả hai**. Kết quả đúng là `show ip bgp summary` có **2 neighbor đều có số ở cột `State/PfxRcd`**.
 - Vì sao cần `ebgp-multihop`?
+  - **Đáp án:** Với eBGP, mặc định gói BGP gửi đi có **TTL = 1**, tức chỉ chấp nhận peer **nối trực tiếp** cùng một mạng L2.
+  - NVA nằm ở `snet-nva` còn Route Server nằm ở `RouteServerSubnet`, hai subnet khác nhau, gói phải đi qua router ảo của Azure nên **không còn là nối trực tiếp**. TTL = 1 làm gói bị loại, phiên không lên được (kẹt ở trạng thái `Active`).
+  - `ebgp-multihop` tăng TTL cho phép peer ở xa nhiều hop. Lab dùng `255` cho đơn giản, giá trị nhỏ như `2` cũng đủ.
 - Route học từ NVA có tác dụng với `vm-test` dù `vm-test` **không nằm cùng subnet** với NVA. Vì sao?
+  - **Đáp án:** Route Server **không gắn route vào từng subnet** như UDR. Nó **lập trình route trực tiếp vào mọi NIC** trong VNet. Vì vậy mọi VM trong VNet, ở bất kỳ subnet nào, đều có dòng `10.99.0.0/16 → IP của NVA` trong Effective routes.
+  - Next hop là **IP của NVA**, mà IP này nằm trong VNet nên `vm-test` đến được bằng system route `10.40.0.0/16 → Virtual network`. NVA không cần chung subnet với VM nào.
+  - Đây là điểm khác UDR: UDR chỉ có tác dụng với subnet được gắn, còn route từ Route Server áp dụng cho **cả VNet** (và các VNet peer có bật gateway transit và use remote Route Server).
 - Nếu bạn tạo thêm UDR `10.99.0.0/16 → None` gắn vào `snet-vm`, route nào thắng?
+  - **Đáp án:** **UDR thắng**. Hai route cùng prefix `/16`, nên xét nguồn: **UDR > BGP > System**.
+  - Trong Effective routes của `vm-test`, route BGP `10.99.0.0/16` chuyển sang **Invalid**, route User `10.99.0.0/16 → None` là **Active**. `ping 10.99.0.1` từ `vm-test` bị **chặn** (traffic bị bỏ).
+  - Chỉ **`snet-vm`** bị ảnh hưởng. Các subnet khác không gắn UDR vẫn dùng route BGP bình thường. Gỡ UDR ra thì route BGP quay lại Active.
 
 ### Bài RS-2. Hai NVA: ECMP, AS-path prepend và failover
 
@@ -2883,9 +2963,34 @@ az vm run-command invoke -g $RG -n vm-nva1 --command-id RunShellScript --scripts
 **Câu hỏi suy nghĩ:**
 
 - ECMP giúp được gì và có rủi ro gì với firewall stateful (đường đi và đường về khác NVA)?
+  - **Giúp được gì:** khi hai NVA quảng bá **cùng prefix với AS-path bằng nhau**, Azure lập trình **cả hai next hop** vào bảng route và **chia tải theo từng luồng** (flow, băm theo 5-tuple). Kết quả là chạy **active/active**: băng thông cộng dồn của cả hai NVA, một NVA chết thì các luồng còn lại vẫn đi qua NVA kia.
+  - **Rủi ro với firewall stateful:** firewall stateful lưu **bảng phiên (session)** cho từng kết nối. Nếu gói **đi** được băm sang NVA1 nhưng gói **về** lại băm sang NVA2 (**asymmetric routing**), NVA2 không có phiên đó nên **thả gói**, kết nối treo.
+  - **Cách giảm rủi ro:** (1) bật **SNAT** trên NVA để gói về buộc quay lại đúng NVA đã xử lý gói đi; (2) dùng **active/standby** bằng AS-path prepend (đúng bước 3 của bài này) để chỉ một NVA nhận traffic; (3) NVA có tính năng **đồng bộ phiên** giữa các node; (4) dùng **Standard Load Balancer (HA ports)**, vì LB dùng băm đối xứng giữ hai chiều của một luồng trên cùng một NVA.
 - Prepend AS-path có tác dụng với route **đi vào VM** hay route **đi ra NVA**? Vì sao ở đây dùng `out` hướng về Route Server?
+  - **Đáp án:** tác động lên route **nằm trong bảng route của VM**, tức hướng **VM → NVA**. NVA2 nối thêm `65002 65002` vào AS-path của route `10.99.0.0/16` mà nó **gửi cho Route Server**. Route Server so sánh AS-path của cùng một prefix từ nhiều NVA: path của NVA2 dài hơn (3 AS so với 1 AS của NVA1) nên **kém ưu tiên**, và Route Server chỉ lập trình next hop là NVA1 vào các VM.
+  - **Vì sao dùng `out`:** `out` là chính sách áp lên **các route NVA2 quảng bá đi** về phía Route Server (`neighbor 10.40.0.4/5 route-map PREPEND out`). Cần prepend đúng ở chỗ Route Server **nhận** route thì nó mới thấy path dài hơn. Nếu dùng `in` thì chỉ thay đổi cách NVA2 xử lý route nhận từ Route Server (như prefix của VNet), **không** ảnh hưởng việc VM chọn NVA nào.
+  - **Không ảnh hưởng:** đường **đi ra của NVA** (NVA tự chọn đường của nó), và không chặn hẳn NVA2: nếu NVA1 chết thì route của NVA2 vẫn được dùng (failover).
 - Nếu NVA chết mà BGP chưa ngắt (trong 3 phút hold timer), traffic ra sao, và cách giảm thời gian này là gì (gợi ý: BFD, timer ngắn hơn nếu NVA hỗ trợ)?
+  - **Traffic ra sao:** Route Server **vẫn tin NVA còn sống** nên vẫn giữ route và lập trình next hop là NVA đã chết. VM tiếp tục gửi traffic vào đó và gói bị **bỏ (black hole)**: timeout, kết nối treo, cho đến khi hold timer hết (mặc định khoảng **180 giây**) thì route mới bị rút và VM chuyển sang NVA còn lại (hoặc mất route nếu không còn NVA nào).
+  - **Lưu ý:** nếu chỉ **dừng dịch vụ FRR êm** (`systemctl stop frr`) thì phiên TCP thường được đóng ngay nên route có thể mất sớm hơn 3 phút. Hold timer mới thực sự quyết định khi NVA **sập đột ngột** (VM crash, mất mạng, deallocate).
+  - **Cách giảm thời gian:**
+    - **Giảm keepalive và hold timer** phía NVA (FRR: `neighbor <ip> timers 10 30`). Hold time thương lượng theo giá trị **nhỏ hơn** của hai phía, nhưng Azure có thể giới hạn mức tối thiểu nên cần đối chiếu tài liệu.
+    - **BFD** (Bidirectional Forwarding Detection): phát hiện lỗi trong vài trăm mili giây đến vài giây. Chỉ dùng được nếu cả NVA và Route Server đều hỗ trợ, đối chiếu tài liệu hiện tại.
+    - Chạy **nhiều NVA ECMP** để khi một NVA chết chỉ mất một phần luồng.
+    - Dùng **script health check** trên NVA: khi dịch vụ chính (firewall, SD-WAN) lỗi thì chủ động rút route BGP (ví dụ shutdown phiên hoặc ngừng quảng bá), không đợi hold timer.
 - So với giải pháp **Standard Load Balancer (HA ports) + UDR**, ưu và nhược điểm của Route Server là gì?
+  - **Ưu điểm của Route Server:**
+    - Route **động**: NVA quảng bá thêm mạng mới thì VM tự nhận, **không phải sửa UDR** bằng tay.
+    - Hợp khi có **nhiều prefix** (SD-WAN, nhiều chi nhánh), và hỗ trợ trao đổi route với VPN/ExpressRoute (**branch-to-branch**).
+    - Áp dụng cho **mọi VM trong VNet** (và spoke qua peering) mà không cần gắn route table vào từng subnet.
+    - Không có thêm một "hop" Load Balancer ở giữa, và có thể **ECMP** nhiều NVA.
+  - **Nhược điểm của Route Server:**
+    - **Failover chậm** (tới khoảng 3 phút do hold timer), trong khi LB phát hiện lỗi bằng **health probe** trong khoảng vài giây.
+    - **Đắt hơn nhiều** (khoảng $330/tháng, chưa tính Public IP) so với Load Balancer Standard.
+    - NVA **bắt buộc hỗ trợ BGP**, cấu hình phức tạp hơn (ASN, peer, multihop).
+    - ECMP dễ gây **asymmetric routing** với firewall stateful, còn LB HA ports băm đối xứng nên giữ hai chiều của luồng trên cùng NVA.
+    - Giới hạn về số peer và số route.
+  - **Chọn nhanh:** ít route, cần **HA đơn giản, failover nhanh, rẻ**, firewall stateful thì **LB (HA ports) + UDR**. Nhiều route thay đổi liên tục, NVA là SD-WAN/router nói BGP thì **Route Server**.
 
 ## Tóm tắt nhanh Route Server
 
@@ -2895,3 +3000,308 @@ az vm run-command invoke -g $RG -n vm-nva1 --command-id RunShellScript --scripts
 - Ưu tiên: **longest prefix**, rồi **UDR > BGP > System**; cùng prefix nhiều NVA thì **AS-path ngắn** thắng, bằng nhau thì **ECMP**.
 - NVA chết thì route biến mất sau hold timer (khoảng 3 phút).
 - **Tốn tiền theo giờ** (khoảng $330/tháng) nên lab xong phải **xoá**.
+
+---
+
+# Azure Private Endpoint (Private Link)
+
+> Phần này tổng hợp từ kiến thức về Azure, không lấy từ slide. Giá, giới hạn và tính năng thay đổi theo thời gian, hãy đối chiếu tài liệu chính thức. Các lệnh trong bài tập **chưa được chạy thử**.
+
+## Tổng quan
+
+- **Private Endpoint (PE)** là một **NIC có IP private lấy từ subnet của bạn**, nối tới **một tài nguyên PaaS cụ thể** (Storage, SQL, Key Vault, Cosmos DB, ACR, App Service...) hoặc tới dịch vụ của chính bạn qua Private Link Service.
+- Traffic đi trong **backbone của Microsoft**, không qua Internet công cộng. Dịch vụ đích có thể **tắt hẳn truy cập public**.
+- Ba khái niệm hay bị lẫn:
+
+| Tên | Vai trò |
+| --- | --- |
+| **Private Link** | Tên công nghệ chung |
+| **Private Endpoint** | Phía **người dùng** (consumer): điểm vào private trong VNet của bạn |
+| **Private Link Service** | Phía **nhà cung cấp** (provider): đặt dịch vụ của mình sau **Standard Load Balancer** để người khác tạo PE tới |
+
+```
+ VM (10.0.1.4) ──► Private Endpoint (10.0.2.5) ═ Microsoft backbone ═► Storage account
+      VNet của bạn                                              (public access: Disabled)
+```
+
+> Ví von: Service Endpoint giống **đi cổng chính nhưng có lối riêng trên đường đi**. Private Endpoint giống **mở một cửa riêng ngay trong nhà bạn** thông thẳng vào đúng căn phòng cần gặp.
+
+## Các thành phần
+
+| Thành phần | Ý nghĩa |
+| --- | --- |
+| **Private endpoint** | Tài nguyên chính, nằm trong một subnet |
+| **NIC của PE** | Azure tạo tự động, **chỉ đọc**, giữ IP private của PE |
+| **Private Link resource** | Tài nguyên đích (ví dụ một storage account) |
+| **Target sub-resource (group ID)** | Phần cụ thể của đích: Storage có `blob`, `file`, `queue`, `table`, `web`, `dfs`; SQL là `sqlServer`; Key Vault là `vault`; ACR là `registry` |
+| **Private DNS zone** | Phân giải tên dịch vụ về IP private của PE |
+| **Connection state** | `Approved`, `Pending`, `Rejected`, `Disconnected` |
+
+> **Một PE chỉ phục vụ một sub-resource.** Storage cần dùng cả blob và file thì phải tạo **hai PE**.
+
+## Tạo bằng Azure Portal (Create a private endpoint)
+
+Tìm **Private endpoints** (*Network foundation → Private Link → Private endpoints*) rồi chọn **Create**. Wizard có các tab sau.
+
+### Tab Basics
+
+| Ô | Ý nghĩa |
+| --- | --- |
+| **Subscription** | Subscription tính tiền cho PE |
+| **Resource group** | Nhóm chứa PE (không bắt buộc cùng nhóm với tài nguyên đích) |
+| **Name** | Tên PE |
+| **Network Interface Name** | Tên NIC mà Azure tạo cho PE |
+| **Region** | Phải **trùng region với VNet** chứa subnet. Tài nguyên đích có thể ở region khác |
+
+### Tab Resource
+
+| Ô | Ý nghĩa |
+| --- | --- |
+| **Connection method** | **Connect to an Azure resource in my directory**: chọn từ danh sách (cùng tenant). **Connect to an Azure resource by resource ID or alias**: nhập ID hoặc alias (tài nguyên của tenant khác, hoặc Private Link Service) |
+| **Resource type** | Loại tài nguyên, ví dụ `Microsoft.Storage/storageAccounts` |
+| **Resource** | Tài nguyên cụ thể |
+| **Target sub-resource** | Sub-resource cần nối (`blob`, `file`, `sqlServer`, `vault`...) |
+
+### Tab Virtual Network
+
+| Ô | Ý nghĩa |
+| --- | --- |
+| **Virtual network** và **Subnet** | Nơi đặt NIC của PE (không dùng `GatewaySubnet`) |
+| **Private IP configuration** | **Dynamically allocate IP address** (mặc định) hoặc **Statically allocate IP address**. Chọn static nếu có rule firewall dựa trên IP |
+| **Application security group** | Tuỳ chọn, gắn NIC của PE vào ASG để dùng trong rule NSG |
+
+Subnet còn có tuỳ chọn **Private endpoint network policy** (xem mục *Network policy* bên dưới).
+
+### Tab DNS
+
+| Ô | Ý nghĩa |
+| --- | --- |
+| **Integrate with private DNS zone** | **Yes**: Azure tạo (hoặc dùng lại) Private DNS zone, link vào VNet và tạo A record tự động. **No**: bạn tự lo DNS |
+| **Subscription**, **Resource group**, **Private DNS zone** | Nơi đặt zone và tên zone (ví dụ `privatelink.blob.core.windows.net`) |
+
+Chọn **Yes** là cách đơn giản nhất cho lab. Tab **Tags** rồi **Review + create** như thường lệ.
+
+## DNS (phần quan trọng nhất)
+
+**Tạo PE xong mà DNS sai thì PE vô dụng.** Cách hoạt động với storage tên `mystorage`:
+
+```
+ mystorage.blob.core.windows.net
+      │  CNAME
+      ▼
+ mystorage.privatelink.blob.core.windows.net
+      │  Private DNS zone (đã link vào VNet)  →  A record
+      ▼
+ 10.0.2.5   (IP private của PE)
+```
+
+1. Tên public `mystorage.blob.core.windows.net` là một **CNAME** trỏ tới `mystorage.privatelink.blob.core.windows.net`.
+2. VNet có **Private DNS zone `privatelink.blob.core.windows.net`** (đã link vào VNet) với A record `mystorage → 10.0.2.5` thì client nhận **IP private**.
+3. Không có zone (hoặc chưa link) thì tên phân giải ra **IP public**. Traffic đi đường public, nếu đã tắt public access thì **bị chặn**.
+
+Tên zone của một số dịch vụ (đối chiếu tài liệu khi dùng):
+
+| Dịch vụ | Private DNS zone |
+| --- | --- |
+| Blob | `privatelink.blob.core.windows.net` |
+| File | `privatelink.file.core.windows.net` |
+| Queue / Table | `privatelink.queue.core.windows.net` / `privatelink.table.core.windows.net` |
+| Data Lake Storage (dfs) | `privatelink.dfs.core.windows.net` |
+| Azure SQL Database | `privatelink.database.windows.net` |
+| Key Vault | `privatelink.vaultcore.azure.net` |
+| Cosmos DB (SQL API) | `privatelink.documents.azure.com` |
+| Container Registry | `privatelink.azurecr.io` |
+| App Service / Functions | `privatelink.azurewebsites.net` |
+| Service Bus / Event Hubs | `privatelink.servicebus.windows.net` |
+
+Các điểm cần nhớ:
+
+- Zone phải có **Virtual network link** tới **mọi VNet** cần phân giải.
+- **Hub-spoke:** thường đặt zone ở một nơi và link vào hub và các spoke, hoặc dùng DNS tập trung ở hub.
+- **DNS tuỳ chỉnh trong VNet:** DNS server đó phải **forward** truy vấn `privatelink.*` về **`168.63.129.16`** (DNS của Azure, chỉ truy cập được từ bên trong Azure).
+- **On-prem:** không gọi được `168.63.129.16`. Dùng **Azure DNS Private Resolver** (inbound endpoint) hoặc một DNS forwarder đặt trong Azure, rồi đặt **conditional forwarder** từ DNS on-prem tới đó.
+- Kiểm tra nhanh trên VM: `nslookup mystorage.blob.core.windows.net` phải ra IP **private**.
+
+## Network policy của subnet (NSG và UDR cho PE)
+
+Mặc định PE **bỏ qua NSG và UDR** của subnet. Tuỳ chọn **Private endpoint network policy** trên subnet quyết định điều này (đã nêu ở phần *Network Policy for Private Endpoints* phía trên):
+
+| Giá trị | NSG áp dụng | UDR áp dụng |
+| --- | --- | --- |
+| Disabled (mặc định) | Không | Không |
+| Network security groups | **Có** | Không |
+| Route tables | Không | **Có** |
+| Enabled | **Có** | **Có** |
+
+- Khi bật UDR, Azure thêm route **/32** tới IP của PE, nhờ đó ép traffic tới PE đi qua firewall (hub-spoke).
+- Chỉ tác động lên traffic **đến** PE, các tài nguyên khác trong subnet vẫn theo NSG/UDR bình thường.
+
+## Bảo mật
+
+- **Tắt Public network access** trên tài nguyên đích. Nếu không, PE chỉ **thêm một đường vào** chứ không đóng đường public.
+- PE ánh xạ tới **một instance cụ thể**, không phải cả loại dịch vụ. Khác với Service Endpoint, bạn không dùng nó để đẩy dữ liệu sang storage account của người khác, nên giúp chống **rò rỉ dữ liệu (data exfiltration)**.
+- PE là **một chiều**: client trong VNet gọi dịch vụ. Dịch vụ **không** chủ động gọi vào VNet của bạn.
+- **Phê duyệt kết nối:** nếu bạn có quyền trên tài nguyên đích thì kết nối tự **Approved**. Nếu tài nguyên thuộc người khác hoặc tenant khác thì ở trạng thái **Pending** đến khi chủ tài nguyên duyệt (xem trang **Pending connections**).
+- **Phân quyền:** cần quyền tạo PE (`Microsoft.Network/privateEndpoints/write`) ở phía mạng, và quyền kết nối trên tài nguyên đích.
+- Dùng **NSG** (khi đã bật network policy) để giới hạn subnet nào được truy cập PE.
+
+## Truy cập PE từ đâu
+
+| Nguồn | Có được không |
+| --- | --- |
+| Cùng VNet | **Được**, trực tiếp |
+| VNet khác qua **VNet peering** (kể cả khác region) | **Được**, nhưng phải giải quyết **DNS** cho VNet đó |
+| **On-prem** qua VPN hoặc ExpressRoute | **Được**, cần DNS forwarder như mục DNS |
+| Internet | Không (IP private) |
+
+- PE phải **cùng region với VNet**, tài nguyên đích có thể ở **region khác**.
+- Không đặt PE trong `GatewaySubnet`.
+
+## So sánh Private Endpoint và Service Endpoint
+
+| | **Private Endpoint** | **Service Endpoint** |
+| --- | --- | --- |
+| IP của dịch vụ | **IP private** trong VNet của bạn | Vẫn là **IP public** của dịch vụ |
+| Truy cập từ on-prem | **Được** | **Không** |
+| Phạm vi | **Một tài nguyên cụ thể** | Cả loại dịch vụ trong region |
+| Chống exfiltration | **Tốt** | Kém hơn |
+| Phụ thuộc DNS | **Có** (bắt buộc cấu hình) | Không |
+| Chi phí | **Có tính tiền** | Miễn phí |
+| Độ phức tạp | Cao hơn | Đơn giản |
+
+Hai cái **dùng được cùng nhau** nhưng thường chọn một: cần truy cập từ on-prem hoặc cần khoá chặt từng tài nguyên thì chọn PE, chỉ cần đơn giản và miễn phí trong cùng VNet thì chọn Service Endpoint.
+
+## Private Link Service (phía nhà cung cấp)
+
+Dùng khi **bạn muốn công bố dịch vụ của mình** cho VNet khác (kể cả tenant khác) qua PE:
+
+- Dịch vụ phải nằm sau **Standard Load Balancer**. Private Link Service gắn vào **frontend IP** của LB đó.
+- Khai báo **NAT IP** (địa chỉ nguồn khách hàng sẽ thấy phía backend), **visibility** (ai được thấy) và **auto-approval** (subscription nào được duyệt tự động).
+- Người dùng tạo PE bằng **resource ID hoặc alias** của Private Link Service.
+
+## Chi phí (tham khảo, đối chiếu trang giá của Azure)
+
+- Tính **theo giờ** cho mỗi PE: khoảng **$0.01/giờ**, tức khoảng **$7 đến $8/tháng**.
+- Cộng **phí dữ liệu qua PE**: khoảng **$0.01/GB** (cả hai chiều).
+- Zone Private DNS tính phí nhỏ theo zone và theo số truy vấn.
+
+## Lưu ý và lỗi hay gặp
+
+| Triệu chứng | Nguyên nhân thường gặp |
+| --- | --- |
+| `nslookup` ra **IP public** | Chưa có Private DNS zone, chưa **link zone vào VNet**, hoặc DNS tuỳ chỉnh chưa forward về `168.63.129.16` |
+| Kết nối bị **403 hoặc timeout** dù đã có PE | Client vẫn đi đường public (DNS sai) trong khi public access đã tắt. Hoặc NSG/UDR chặn (khi đã bật network policy) |
+| Trạng thái **Pending** | Chưa được chủ tài nguyên đích duyệt |
+| Trạng thái **Disconnected** | Tài nguyên đích đã bị xoá hoặc kết nối bị từ chối |
+| Chỉ blob chạy, file không chạy | Storage cần **PE riêng cho từng sub-resource** |
+| Không đổi được IP của PE | NIC của PE chỉ đọc. Muốn đổi IP thì xoá và tạo lại PE (hoặc dùng IP static ngay từ đầu) |
+
+Các lưu ý khác:
+
+- **Azure SQL:** với PE, kết nối đi theo chế độ **proxy** qua cổng 1433.
+- **App Service:** PE chỉ lo traffic **vào** ứng dụng. Traffic **ra** của app cần **VNet integration**.
+- Có giới hạn số PE theo VNet và theo subscription. Đối chiếu *Azure limits*.
+
+## Kiểm tra và xử lý sự cố
+
+```bash
+# Trên VM trong VNet
+nslookup mystorage.blob.core.windows.net                 # phải ra 10.x.x.x
+nslookup mystorage.blob.core.windows.net 168.63.129.16   # hỏi thẳng DNS Azure
+curl -s -o /dev/null -w "%{http_code} %{remote_ip}\n" https://mystorage.blob.core.windows.net/
+```
+
+Cột `remote_ip` của `curl` cho biết traffic đi vào **IP private của PE** hay IP public.
+
+Trên Portal:
+
+- Trang **Private endpoints**: xem **Connection state**, IP, sub-resource.
+- **Effective routes** của NIC VM: có route `/32` tới PE khi đã bật network policy cho UDR.
+- **Network Watcher → Connection troubleshoot** và **Next hop**.
+- Trang **Private DNS zone → Virtual network links**: xác nhận VNet đã được link.
+
+## Tạo bằng Azure CLI (mẫu)
+
+```bash
+RG=rg-pe; LOC=indonesiacentral
+az group create -n $RG -l $LOC
+az network vnet create -g $RG -n vnet-pe --address-prefixes 10.50.0.0/16 \
+  --subnet-name snet-pe --subnet-prefixes 10.50.1.0/24
+
+# Storage account, tắt truy cập public
+ST=stpe$RANDOM
+az storage account create -g $RG -n $ST -l $LOC --sku Standard_LRS --public-network-access Disabled
+ST_ID=$(az storage account show -g $RG -n $ST --query id -o tsv)
+
+# Private endpoint cho sub-resource blob
+az network private-endpoint create -g $RG -n pe-blob --vnet-name vnet-pe --subnet snet-pe \
+  --private-connection-resource-id $ST_ID --group-id blob --connection-name conn-blob
+
+# Private DNS zone, link vào VNet, tạo A record tự động
+az network private-dns zone create -g $RG -n privatelink.blob.core.windows.net
+az network private-dns link vnet create -g $RG -z privatelink.blob.core.windows.net \
+  -n link-vnet-pe -v vnet-pe -e false
+az network private-endpoint dns-zone-group create -g $RG --endpoint-name pe-blob -n zg-blob \
+  --private-dns-zone privatelink.blob.core.windows.net --zone-name blob
+
+# Xem IP của PE và connection state
+az network private-endpoint show -g $RG -n pe-blob \
+  --query "{state:privateLinkServiceConnections[0].privateLinkServiceConnectionState.status, nic:networkInterfaces[0].id}" -o jsonc
+```
+
+## Bài tập Private Endpoint
+
+### Bài PE-1. Storage + Private Endpoint + DNS
+
+**Mục tiêu:** thấy rõ vai trò của DNS và của việc tắt public access.
+
+**Chi phí:** 1 VM B1s, 1 PE, 1 storage, vài chục nghìn đồng. **Xoá resource group khi xong.**
+
+**Yêu cầu:**
+
+1. Tạo VNet `vnet-pe` (`10.50.0.0/16`) với subnet `snet-pe` (`10.50.1.0/24`) và `snet-vm` (`10.50.2.0/24`).
+2. Tạo storage account với **Public network access = Disabled**.
+3. Tạo 1 VM Ubuntu trong `snet-vm` (có Public IP để dùng Run command hoặc SSH).
+4. **Trước khi tạo PE:** từ VM chạy `nslookup <storage>.blob.core.windows.net`. Ghi lại IP (là **IP public**) và `curl` xem mã trả về (bị chặn).
+5. Tạo PE `pe-blob` cho sub-resource `blob`, **không** bật tích hợp DNS (tab DNS chọn **No**). Chạy lại `nslookup`: vẫn ra IP public. Giải thích vì sao.
+6. Tạo Private DNS zone `privatelink.blob.core.windows.net`, link vào `vnet-pe`, thêm DNS zone group cho PE. Chạy lại `nslookup`: phải ra **IP private** (`10.50.1.x`).
+7. Chạy `curl -s -o /dev/null -w "%{http_code} %{remote_ip}\n" https://<storage>.blob.core.windows.net/`: `remote_ip` phải là IP private của PE.
+8. Từ **máy của bạn** (ngoài VNet) truy cập cùng địa chỉ: bị chặn vì public access đã tắt.
+9. **Phá thử:** xoá **Virtual network link** của zone. `nslookup` lại: quay về IP public và kết nối hỏng. Thêm link lại thì hết lỗi.
+10. Dọn dẹp: xoá resource group.
+
+**Câu hỏi suy nghĩ:**
+
+- Vì sao tạo PE xong mà chưa có DNS zone thì `nslookup` vẫn ra IP public?
+- Vì sao tên public lại là CNAME trỏ tới `privatelink.*`?
+- Tắt public access có đủ chặn truy cập từ Internet không, và PE có làm điều đó thay bạn không?
+- Nếu cần dùng cả `blob` và `file` của cùng storage thì phải làm gì?
+
+### Bài PE-2. Network policy: NSG và UDR trên PE
+
+**Mục tiêu:** hiểu vì sao NSG mặc định không áp dụng cho PE và cách bật.
+
+**Yêu cầu:**
+
+1. Dùng hạ tầng của PE-1. Tạo NSG `nsg-pe` có rule **Deny** outbound/inbound tới IP của PE, gắn vào `snet-pe` (và NSG cho `snet-vm` nếu cần). Kiểm tra: traffic vẫn **đi được** vì network policy đang Disabled.
+2. Bật **Private endpoint network policy = Network security groups** cho `snet-pe`. Kiểm tra lại: traffic bị chặn.
+3. Sửa rule thành **Allow** từ `snet-vm` tới `snet-pe` cổng 443. Traffic lại thông.
+4. Bật thêm **Route tables** và tạo UDR trỏ tới một NVA. Xem **Effective routes** của NIC VM, tìm route `/32` tới PE.
+5. Dọn dẹp: xoá resource group.
+
+**Câu hỏi suy nghĩ:**
+
+- Vì sao mặc định NSG và UDR không áp dụng cho PE?
+- Bật network policy ảnh hưởng đến các tài nguyên khác trong `snet-pe` thế nào?
+- Muốn mọi traffic tới PE đi qua Azure Firewall ở hub thì cần bật những gì?
+
+## Tóm tắt nhanh Private Endpoint
+
+- **PE** = NIC có IP private trong VNet, nối tới **một tài nguyên PaaS cụ thể**, traffic đi trong **backbone Microsoft**.
+- **Một PE = một sub-resource** (blob, file, sqlServer, vault...).
+- **DNS là phần dễ sai nhất:** cần **Private DNS zone `privatelink.*`**, **link vào VNet**; DNS tuỳ chỉnh phải forward về **`168.63.129.16`**; on-prem cần **DNS Private Resolver** hoặc forwarder.
+- Muốn thật sự private phải **tắt Public network access** trên tài nguyên đích.
+- Mặc định PE **bỏ qua NSG/UDR**, bật bằng **Private endpoint network policy** trên subnet.
+- PE phải **cùng region với VNet**, đích có thể khác region; truy cập được từ **VNet peering và on-prem**.
+- Khác **Service Endpoint**: PE dùng **IP private**, truy cập được từ on-prem, chống exfiltration tốt, nhưng **tốn tiền** và cần DNS.
+- Chi phí khoảng **$0.01/giờ** mỗi PE cộng phí dữ liệu. Lab xong phải **xoá**.
