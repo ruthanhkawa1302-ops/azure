@@ -130,7 +130,7 @@ Quyết định **NSG và UDR có tác động lên traffic đi đến Private E
 
 ## Các cách truy cập từ bên ngoài (external access)
 
-> Phần này không lấy từ slide, mà tổng hợp từ kiến thức về Azure. Bài tập thực hành nằm trong [bai-tap-network.md](bai-tap-network.md).
+> Phần này không lấy từ slide, mà tổng hợp từ kiến thức về Azure. Bài tập thực hành (bài 11–16) nằm ở mục *Bài tập thực hành Azure Networking* ở cuối file.
 
 Chia làm 3 nhóm theo chiều traffic:
 
@@ -2259,7 +2259,7 @@ Mẹo debug khi redirect lạ: app backend tự redirect sang hostname nội b�
 ## Chi phí (tham khảo, đối chiếu trang giá của Azure)
 
 - Tính theo giờ gồm **phí cố định** (theo gateway) và **phí Capacity Unit** theo mức dùng thực tế. Thêm Public IP và băng thông ra ngoài.
-- Theo ước tính trong `bai-tap-network.md`: WAF_v2 khoảng **$0.443/giờ cố định + khoảng $0.0144/CU/giờ**, tức khoảng **$330/tháng** nếu để chạy liên tục. Standard_v2 rẻ hơn khoảng một nửa phí cố định.
+- Theo ước tính trong mục *Bài tập thực hành Azure Networking* ở cuối file: WAF_v2 khoảng **$0.443/giờ cố định + khoảng $0.0144/CU/giờ**, tức khoảng **$330/tháng** nếu để chạy liên tục. Standard_v2 rẻ hơn khoảng một nửa phí cố định.
 - **Stop/Start:** gateway v2 dừng được bằng `az network application-gateway stop` và **không bị tính tiền khi đang stopped**. Dừng thay vì xoá nếu muốn giữ cấu hình.
 
 ## So sánh với các dịch vụ khác
@@ -2295,7 +2295,7 @@ Mẹo debug khi redirect lạ: app backend tự redirect sang hostname nội b�
 
 ## Lab: Application Gateway WAF với path-based routing
 
-Mô hình đã làm ở Bài 10 trong `bai-tap-network.md`.
+Mô hình đã làm ở Bài 10 trong mục *Bài tập thực hành Azure Networking* ở cuối file.
 
 ```
 Internet → pip-agw → AGW WAF_v2 (snet-agw 10.20.0.0/24)
@@ -3173,6 +3173,8 @@ Hai cái **dùng được cùng nhau** nhưng thường chọn một: cần truy
 
 ## Private Link Service (phía nhà cung cấp)
 
+> Bản đầy đủ (NAT IP, visibility, auto-approval, Proxy Protocol, CLI, bài tập) nằm ở mục **Azure Private Link Service (PLS)** ở cuối file.
+
 Dùng khi **bạn muốn công bố dịch vụ của mình** cho VNet khác (kể cả tenant khác) qua PE:
 
 - Dịch vụ phải nằm sau **Standard Load Balancer**. Private Link Service gắn vào **frontend IP** của LB đó.
@@ -3305,3 +3307,745 @@ az network private-endpoint show -g $RG -n pe-blob \
 - PE phải **cùng region với VNet**, đích có thể khác region; truy cập được từ **VNet peering và on-prem**.
 - Khác **Service Endpoint**: PE dùng **IP private**, truy cập được từ on-prem, chống exfiltration tốt, nhưng **tốn tiền** và cần DNS.
 - Chi phí khoảng **$0.01/giờ** mỗi PE cộng phí dữ liệu. Lab xong phải **xoá**.
+
+---
+
+# Azure Private Link Service (PLS)
+
+> Phần này tổng hợp từ kiến thức về Azure, không lấy từ slide. Giá, giới hạn và tính năng thay đổi theo thời gian, hãy đối chiếu tài liệu chính thức. Các lệnh trong bài tập **chưa được chạy thử**. Phần *Private Endpoint* ở trên là phía **người dùng (consumer)**; phần này là phía **nhà cung cấp (provider)**.
+
+## 1. Tổng quan
+
+- **Private Link Service (PLS)** cho phép bạn **công bố dịch vụ của chính mình** (chạy trên VM, VMSS, AKS... phía sau một **Standard Load Balancer**) để **VNet khác** truy cập bằng **IP private**, thông qua **Private Endpoint (PE)** của họ.
+- Traffic đi trong **backbone Microsoft**, không qua Internet, không cần Public IP, không cần VNet peering, không cần VPN.
+- Là cơ chế **một chiều**: consumer gọi vào provider. Provider **không** thấy hay gọi ngược vào VNet của consumer.
+- Consumer có thể ở **subscription khác, tenant khác**, thậm chí **address space trùng** với provider (nhờ NAT, xem mục 4).
+- Tài nguyên: `Microsoft.Network/privateLinkServices`.
+
+```
+   VNET CỦA CONSUMER                                 VNET CỦA PROVIDER
+ ┌──────────────────────┐                   ┌─────────────────────────────────────┐
+ │ VM client            │                   │  Private Link Service (pls-web)     │
+ │   │                  │                   │     ▲ NAT IP 10.1.9.x (snet-pls)    │
+ │   ▼                  │   Private Link    │     │                               │
+ │ Private Endpoint ════╪═══ (backbone MS) ═╪═════╯                               │
+ │  10.2.1.5            │                   │  Standard Load Balancer (internal)  │
+ └──────────────────────┘                   │     ├── VM web 1                    │
+                                            │     └── VM web 2                    │
+                                            └─────────────────────────────────────┘
+```
+
+### Ba vai trò cần phân biệt
+
+| Khái niệm | Phía | Là gì |
+| --- | --- | --- |
+| **Private Link** | Chung | Tên công nghệ |
+| **Private Endpoint** | Consumer | NIC IP private trong VNet của người dùng |
+| **Private Link Service** | **Provider** | Cửa công bố dịch vụ, gắn vào frontend của Standard LB |
+
+> Ví von: PLS là **quầy tiếp tân** của toà nhà bạn (provider) mà bạn tự quyết cho ai vào. PE là **cửa phụ** nằm trong nhà của khách, dẫn thẳng tới quầy tiếp tân đó.
+
+### Khi nào dùng PLS
+
+| Tình huống | Vì sao PLS hợp |
+| --- | --- |
+| Bán dịch vụ **SaaS/API** cho khách hàng mà họ không muốn đi qua Internet | Khách tạo PE trong VNet của họ, dịch vụ hiện như một IP private |
+| **Công ty có nhiều VNet/subscription/tenant** và chỉ muốn mở **một dịch vụ**, không mở cả mạng | Khác peering: peering mở **toàn bộ** (hoặc cả subnet), PLS chỉ mở **một dịch vụ** |
+| **Address space trùng nhau** (ví dụ hai công ty cùng dùng `10.0.0.0/16`) không peering được | PLS dùng NAT nên **không cần** address space khác nhau |
+| Cần cho **on-prem** vào một dịch vụ trong Azure mà không mở cả mạng | On-prem → VPN/ExpressRoute → PE → PLS |
+| Công bố dịch vụ nội bộ cho **Front Door Premium** hoặc đối tác gọi vào origin private | AFD Premium tạo PE (**cần provider duyệt**, đây là lúc gặp **Pending connection**) |
+
+### Khi nào KHÔNG dùng PLS
+
+- Hai VNet cùng bên quản lý và cần nói chuyện **nhiều dịch vụ, nhiều cổng** → **VNet peering** đơn giản và rẻ hơn.
+- Dịch vụ cần **biết IP gốc** của client mà bạn không muốn bật proxy protocol → xem mục 4 (NAT).
+- Dịch vụ là **PaaS của Azure** (Storage, SQL...) → dùng **Private Endpoint** trực tiếp, Microsoft đã có sẵn PLS cho họ.
+
+## 2. Dịch vụ Azure dùng PLS "ngầm"
+
+PLS không chỉ để bạn dùng. Nhiều dịch vụ của Azure và bên thứ ba dựng bằng PLS:
+
+| Dịch vụ | PLS đóng vai trò gì |
+| --- | --- |
+| **Storage, SQL, Key Vault, Cosmos DB...** | Mỗi dịch vụ PaaS là một PLS do Microsoft vận hành; **PE của bạn nối tới PLS đó** |
+| **AKS private cluster** | API server của control plane công bố qua PLS, node/PE trong VNet của bạn nối vào |
+| **Azure Front Door Premium** | Nối tới origin private bằng PE do AFD tạo; trỏ tới **PLS** của bạn (origin sau Internal LB) hoặc PaaS. Kết nối **Pending** cho đến khi bạn duyệt |
+| **Azure Databricks, Snowflake, Confluent...** | Bên thứ ba công bố dịch vụ qua PLS (alias), bạn tạo PE tới alias |
+| **Application Gateway Private Link** | Cho phép khách tạo PE tới frontend private của App Gateway |
+
+## 3. Các thành phần của một PLS
+
+| Thành phần | Ý nghĩa |
+| --- | --- |
+| **Load balancer + Frontend IP configuration** | PLS **gắn vào frontend IP** của một **Standard Load Balancer**. Traffic từ PE đi vào frontend này rồi theo load-balancing rule tới backend pool. Thường dùng **Internal LB**, public LB cũng được |
+| **Source NAT subnet và NAT IP** | Subnet trong VNet provider để cấp **NAT IP** (xem mục 4) |
+| **Visibility** | Ai được **nhìn thấy** và tạo PE tới PLS |
+| **Auto-approval** | Subscription nào được **tự động duyệt** |
+| **Alias** | Chuỗi định danh toàn cầu, dạng `<tên>.<guid>.<region>.azure.privatelinkservice`. Consumer dùng alias thay cho Resource ID khi **không có quyền đọc** tài nguyên của bạn |
+| **Private endpoint connections** | Danh sách PE đã gửi yêu cầu, kèm trạng thái |
+| **Proxy protocol (TCP Proxy v2)** | Tuỳ chọn để backend nhận được **IP nguồn thật** và **LinkID** của PE |
+
+### Điều kiện của Load Balancer
+
+- Phải là **Standard SKU** (Basic không được).
+- Backend pool gồm VM/VMSS trong **cùng VNet** với PLS.
+- PLS **và** LB phải ở **cùng region** (đối chiếu tài liệu với trường hợp mới).
+- Một frontend IP của LB gắn được vào PLS. Một LB có thể có **nhiều PLS** (mỗi PLS một frontend), có giới hạn số lượng.
+- LB vẫn phải có **health probe và load-balancing rule** bình thường, nếu không PE kết nối được nhưng không có phản hồi.
+
+## 4. NAT IP: phần dễ hiểu sai nhất
+
+- Khi consumer gọi qua PE, gói tin đến backend có **IP nguồn bị đổi (SNAT) thành NAT IP** lấy từ subnet bạn chỉ định. Backend **không thấy IP của client thật** và không thấy IP của PE.
+- Nhờ NAT nên provider và consumer **không cần address space khác nhau** và không cần route lẫn nhau.
+- Cấu hình **NAT IP configuration**:
+  - Chọn **một subnet** (nên là subnet riêng, ví dụ `snet-pls`) và một địa chỉ (động hoặc tĩnh).
+  - Một PLS có thể có **nhiều NAT IP** (tham khảo: tối đa 8) để có thêm cổng SNAT.
+  - Mỗi NAT IP cung cấp khoảng **64.000 cổng TCP** cho **mỗi backend VM** (đối chiếu tài liệu). Cần nhiều kết nối đồng thời thì **thêm NAT IP**.
+- **Subnet NAT phải tắt Private Link Service network policy** (`privateLinkServiceNetworkPolicies = Disabled`), nếu không không tạo được PLS trên subnet đó. Trên Portal/Terraform bạn gặp tuỳ chọn *Private link service network policy*.
+- **NAT IP và NSG:** NSG của subnet **backend** phải cho phép nguồn là **dải NAT IP** (hoặc service tag `VirtualNetwork`), vì backend thấy nguồn là NAT IP.
+
+### Muốn biết client thật là ai?
+
+Bật **TCP Proxy Protocol v2** trên PLS:
+
+- PLS chèn một **header Proxy Protocol v2** vào đầu kết nối, chứa **IP nguồn gốc** của consumer và **LinkID** (định danh của PE).
+- **Ứng dụng backend phải biết đọc header này** (nginx `listen 80 proxy_protocol;`, HAProxy `accept-proxy`). Nếu ứng dụng không hiểu, kết nối **lỗi** vì header bị coi là dữ liệu rác.
+- Chỉ dùng cho **TCP**. Chỉ bật khi backend đã sẵn sàng.
+
+> **Hạn chế:** tính năng này khó dùng cho consumer bên ngoài mà nguồn họ là IP private trong VNet của họ, và IP đó có thể trùng với mạng khác. Thường dùng **LinkID** để biết "khách hàng nào" (mỗi khách một PE) hơn là IP.
+
+## 5. Visibility và Auto-approval (kiểm soát ai vào)
+
+### Visibility
+
+| Giá trị | Ai thấy/tạo được PE bằng... | Dùng khi |
+| --- | --- | --- |
+| **Role-based access control only** | Chỉ người có quyền Azure RBAC trên PLS (Resource ID). Alias không dùng được từ ngoài | Nội bộ cùng tenant |
+| **Restricted by subscription** | Chỉ **các subscription trong danh sách** được dùng alias | Đối tác cụ thể |
+| **Anyone with your alias** | **Bất kỳ ai** biết alias | Dịch vụ công khai (SaaS). Vẫn cần duyệt trừ khi auto-approve |
+
+### Auto-approval
+
+- Liệt kê **subscription ID** được **tự động Approved** khi tạo PE.
+- Subscription nằm ngoài danh sách thì kết nối ở trạng thái **Pending** cho đến khi bạn duyệt tay.
+- Khuyến nghị: bắt đầu **không auto-approve**, thêm dần khi tin cậy.
+
+### Trạng thái kết nối (provider thấy trên trang *Private endpoint connections* của PLS)
+
+| Trạng thái | Ý nghĩa | Provider làm gì |
+| --- | --- | --- |
+| **Pending** | Consumer đã yêu cầu, chờ duyệt | **Approve** hoặc **Reject** |
+| **Approved** | Đã duyệt, traffic đi được | Có thể **Reject** để thu hồi |
+| **Rejected** | Provider từ chối | Consumer không dùng được. Muốn mở lại phải **tạo kết nối mới** hoặc provider approve lại |
+| **Disconnected** | Consumer xoá PE hoặc PLS bị xoá | Provider có thể **Remove** dòng đó |
+
+> Liên hệ câu hỏi ban đầu: **"Pending connection" trong Azure** phần lớn là khi bạn (consumer) tạo PE tới **PLS của người khác** hoặc tài nguyên của tenant khác. Người nhận (provider) phải vào PLS (hoặc tài nguyên đích) → **Private endpoint connections** → **Approve**.
+
+## 6. Luồng hoạt động từ A đến Z
+
+```
+PROVIDER                                     CONSUMER
+1. Tạo Standard LB + backend (VM)
+2. Tắt PLS network policy ở snet-pls
+3. Tạo PLS: chọn LB frontend, NAT subnet,
+   visibility, auto-approval
+4. Lấy Resource ID hoặc Alias ─────────────► 5. Tạo PE: Connect by resource ID or alias
+                                                (điền alias, request message)
+6. Thấy kết nối Pending ◄───────────────────  PE ở trạng thái Pending
+7. Approve ────────────────────────────────► PE chuyển Approved, có IP private
+                                            8. (Tuỳ chọn) tạo DNS record trỏ tên về IP của PE
+                                            9. Client gọi IP/tên → qua PE → PLS → LB → backend
+```
+
+**Lưu ý DNS:** PLS **không có sẵn zone `privatelink.*`** như PaaS của Azure. Consumer thường:
+
+- Dùng **thẳng IP private của PE**, hoặc
+- Tạo **Private DNS zone riêng** (ví dụ `myservice.internal`) có A record trỏ về IP của PE, link vào VNet của họ.
+
+## 7. Tạo bằng Azure Portal
+
+### Phía provider: *Private Link services → Create*
+
+| Tab | Ô | Ý nghĩa |
+| --- | --- | --- |
+| **Basics** | Subscription, Resource group, Name, Region | Region phải cùng với LB |
+| **Outbound settings** | **Load balancer** | Chọn **Standard LB** đã có (dropdown chỉ liệt kê LB phù hợp) |
+| | **Load balancer frontend IP address** | Chọn frontend IP muốn công bố |
+| | **Source NAT subnet** | Subnet cấp NAT IP (ví dụ `snet-pls`) |
+| | **Enable TCP proxy V2** | Chỉ bật nếu backend đọc được proxy protocol. Mặc định **No** |
+| | **Private IP address settings** | NAT IP: **Dynamic/Static**, bấm **Add** để thêm NAT IP khác |
+| **Access security** | **Visibility** | Ba mức ở mục 5 |
+| | **Auto-approval (subscriptions)** | Danh sách subscription tự duyệt |
+| **Tags**, **Review + create** | | |
+
+Sau khi tạo, mở PLS để thấy **Alias** ở trang *Overview*, và **Private endpoint connections** để duyệt.
+
+### Phía consumer: *Private endpoints → Create*
+
+- Tab **Resource** → **Connection method** chọn **Connect to an Azure resource by resource ID or alias**.
+- Điền **Resource ID or alias** của PLS và **Request message** (ví dụ "Cho Contoso, hợp đồng 2026").
+- Không có ô *Target sub-resource* như PaaS.
+- Tab **DNS** thường chọn **No** vì PLS không có zone `privatelink.*` chuẩn.
+
+## 8. Tạo bằng Azure CLI (mẫu)
+
+> Hỏi xác nhận và kiểm tra subscription (`az account show`) trước khi chạy. Đây là mẫu, đổi tên và region cho phù hợp.
+
+```bash
+RG=rg-pls; LOC=indonesiacentral
+
+# ===== PROVIDER =====
+az group create -n $RG -l $LOC
+az network vnet create -g $RG -n vnet-provider --address-prefixes 10.1.0.0/16 \
+  --subnet-name snet-backend --subnet-prefixes 10.1.1.0/24
+# Subnet cho NAT IP: PHẢI tắt private link service network policy
+az network vnet subnet create -g $RG --vnet-name vnet-provider -n snet-pls \
+  --address-prefixes 10.1.9.0/24 --private-link-service-network-policies Disabled
+
+# Standard Internal LB với 2 VM backend (tạo VM + gắn pool như bài LB)
+az network lb create -g $RG -n ilb-web --sku Standard --vnet-name vnet-provider \
+  --subnet snet-backend --frontend-ip-name fe-web --backend-pool-name be-web
+az network lb probe create -g $RG --lb-name ilb-web -n probe-http --protocol Tcp --port 80
+az network lb rule create -g $RG --lb-name ilb-web -n rule-http --protocol Tcp \
+  --frontend-port 80 --backend-port 80 --frontend-ip-name fe-web \
+  --backend-pool-name be-web --probe-name probe-http
+
+# Tạo PLS gắn vào frontend của LB
+az network private-link-service create -g $RG -n pls-web -l $LOC \
+  --vnet-name vnet-provider --subnet snet-pls \
+  --lb-name ilb-web --lb-frontend-ip-configs fe-web
+
+PLS_ID=$(az network private-link-service show -g $RG -n pls-web --query id -o tsv)
+PLS_ALIAS=$(az network private-link-service show -g $RG -n pls-web --query alias -o tsv)
+
+# ===== CONSUMER (VNet khác, address space có thể trùng) =====
+az network vnet create -g $RG -n vnet-consumer --address-prefixes 10.1.0.0/16 \
+  --subnet-name snet-pe --subnet-prefixes 10.1.2.0/24
+az network private-endpoint create -g $RG -n pe-to-pls --vnet-name vnet-consumer \
+  --subnet snet-pe --private-connection-resource-id $PLS_ID \
+  --connection-name conn-pls --manual-request true --request-message "Lab PLS"
+# Nếu chỉ có alias:  --private-connection-resource-id $PLS_ALIAS (kèm --manual-request true)
+
+# ===== PROVIDER: xem và duyệt kết nối =====
+az network private-endpoint-connection list --id $PLS_ID -o table
+CONN_ID=$(az network private-endpoint-connection list --id $PLS_ID --query "[0].id" -o tsv)
+az network private-endpoint-connection approve --id $CONN_ID --description "Approved"
+# Hoặc: reject / delete (Remove)
+# az network private-endpoint-connection reject --id $CONN_ID --description "No"
+
+# Xem IP private của PE (consumer)
+NIC_ID=$(az network private-endpoint show -g $RG -n pe-to-pls --query "networkInterfaces[0].id" -o tsv)
+az network nic show --ids $NIC_ID --query "ipConfigurations[0].privateIPAddress" -o tsv
+```
+
+## 9. Giới hạn và hạn chế cần nhớ
+
+| Hạn chế | Chi tiết |
+| --- | --- |
+| LB bắt buộc **Standard** | Basic LB không dùng |
+| **Một chiều** | Provider không khởi tạo kết nối ngược vào consumer |
+| Backend thấy **IP NAT** | Muốn IP gốc phải bật **Proxy Protocol v2** (TCP) và app phải đọc được |
+| **Không dùng được** NSG flow trên PE | Phụ thuộc network policy phía consumer, xem phần *Network policy* ở trên |
+| Giao thức | Hỗ trợ **TCP và UDP**, **IPv4**. Đối chiếu tài liệu về IPv6 và các giao thức khác |
+| Hạn mức (tham khảo) | Khoảng 8 NAT IP mỗi PLS, 8 frontend IP configuration, khoảng 1000 kết nối PE mỗi PLS; kiểm tra *Azure limits* |
+| Subnet NAT | Phải tắt *PLS network policy*, nên đặt riêng và đủ rộng |
+| Không **đổi** LB hay frontend của PLS đang chạy tuỳ ý | Thường phải tạo lại PLS (kiểm tra thực tế) |
+| Region | PE phải **cùng region với VNet consumer**. PLS và LB cùng region |
+| **DNS** | Không có zone `privatelink.*` sẵn như PaaS |
+| Xoá PLS | PE phía consumer chuyển sang **Disconnected**, consumer không gọi được nữa |
+
+## 10. Chi phí (tham khảo, đối chiếu trang giá của Azure)
+
+| Khoản | Mức tham khảo |
+| --- | --- |
+| Private Link Service (bản thân) | Không tính phí theo giờ |
+| Dữ liệu qua PLS | Khoảng **$0.01/GB** (xử lý dữ liệu inbound/outbound qua Private Link) |
+| Private Endpoint (phía consumer) | Khoảng **$0.01/giờ** + $0.01/GB, tức khoảng $7 đến $8/tháng |
+| Standard Load Balancer | Khoảng $0.025/giờ + $0.005/GB |
+| VM backend | Theo SKU, B1s khoảng $0.0104/giờ |
+
+- Lab 2 giờ gồm: 1 LB, 2 VM B1s, 1 PE, vài VM client: khoảng **$0.1 đến $0.3**.
+- **Xoá cả resource group** sau khi xong.
+
+## 11. Xử lý sự cố
+
+| Triệu chứng | Nguyên nhân thường gặp |
+| --- | --- |
+| Tạo PLS báo lỗi về subnet | Subnet NAT chưa tắt **Private Link Service network policy** |
+| Không chọn được LB khi tạo PLS | LB không phải **Standard**, khác region, hoặc không có frontend IP phù hợp |
+| PE ở **Pending** mãi | Provider chưa duyệt hoặc subscription không nằm trong **auto-approval** |
+| PE ở **Rejected** | Provider từ chối. Hỏi provider hoặc tạo kết nối mới |
+| PE ở **Disconnected** | PLS đã bị xoá hoặc consumer bị gỡ |
+| PE **Approved** nhưng **gọi timeout** | LB không có **load-balancing rule** đúng cổng, **health probe fail** (VM không lên), hoặc NSG backend chặn nguồn là **NAT IP** |
+| Kết nối được nhưng backend log **thấy IP lạ** | Đó là **NAT IP** của PLS. Bật Proxy Protocol v2 nếu cần IP gốc |
+| Bật **Proxy Protocol** xong **lỗi 400/đứt kết nối** | Backend **không đọc được** header Proxy Protocol (nginx thiếu `proxy_protocol`) |
+| Hết kết nối đồng thời, lỗi SNAT | Thêm **NAT IP** vào PLS |
+| Consumer không phân giải được tên | PLS **không tạo DNS** cho consumer, tự thêm Private DNS zone hoặc dùng IP |
+
+**Cách kiểm tra từng bước (theo thứ tự):**
+
+1. Từ VM **trong VNet provider**, gọi thẳng **frontend IP của LB**: chạy được thì LB và backend ổn.
+2. Xem **LB → Metrics → Health Probe Status**: backend có healthy không.
+3. Trên PLS: **Private endpoint connections** có **Approved** chưa.
+4. Trên PE (consumer): **Connection state**, lấy IP private.
+5. Từ VM trong VNet consumer: `curl http://<IP của PE>` hoặc `Test-NetConnection <IP> -Port 80`.
+6. Kiểm tra **NSG backend** cho phép nguồn là **dải NAT IP** (`snet-pls`).
+7. **Network Watcher → Connection troubleshoot** từ VM consumer tới IP của PE.
+
+## 12. So sánh nhanh: PLS và các cách kết nối khác
+
+| | **Private Link Service + PE** | **VNet Peering** | **VPN Gateway VNet-to-VNet** | **Public Endpoint + IP whitelist** |
+| --- | --- | --- | --- | --- |
+| Phạm vi mở ra | **Một dịch vụ** (LB frontend) | Cả VNet hoặc subnet | Cả mạng | Một dịch vụ qua Internet |
+| Address space trùng nhau | **Được** (nhờ NAT) | **Không** | **Không** | Không liên quan |
+| Hướng | **Một chiều** (consumer → provider) | Hai chiều | Hai chiều | Một chiều |
+| Qua Internet | Không | Không | Có (IPsec mã hoá) | Có |
+| Tenant/subscription khác | **Dễ** (duyệt kết nối) | Làm được, cần quyền hai bên | Phức tạp | Dễ |
+| Biết IP client thật | Cần **Proxy Protocol** | Có | Có | Có |
+| Chi phí | PE + dữ liệu + LB | Theo GB peering | **Gateway tính theo giờ** | Thấp |
+| Độ phức tạp | Trung bình | Thấp | Cao | Thấp, kém an toàn |
+
+Chọn nhanh:
+
+- Mở **một dịch vụ** cho khách, đối tác, hoặc VNet có **IP trùng** → **PLS**.
+- Hai VNet nội bộ cần giao tiếp nhiều thứ → **VNet peering**.
+- Truy cập **PaaS của Azure** → **Private Endpoint** tới PLS do Microsoft vận hành, không cần tự dựng PLS.
+
+## Bài tập Private Link Service
+
+### Bài PLS-1. Công bố một web service giữa hai VNet có address space trùng nhau
+
+**Mục tiêu:** hiểu PLS, NAT IP và vai trò Standard LB. Thấy rõ PLS giải quyết được tình huống **peering không làm được**.
+
+**Chi phí:** 1 Standard Internal LB (~$0.025/giờ), 2 VM B1s backend, 1 VM B1s client, 1 PE (~$0.01/giờ). Làm 2 giờ khoảng **$0.15 đến $0.3**. **Xoá resource group khi xong.**
+
+**Sơ đồ:**
+
+```
+ vnet-provider 10.10.0.0/16                              vnet-consumer 10.10.0.0/16 (TRÙNG!)
+ ┌───────────────────────────────┐                      ┌───────────────────────────────┐
+ │ snet-backend 10.10.1.0/24     │                      │ snet-client 10.10.1.0/24      │
+ │   vm-web1, vm-web2 (nginx)    │                      │   vm-client                   │
+ │   ilb-web (10.10.1.10)        │                      │ snet-pe 10.10.2.0/24          │
+ │ snet-pls 10.10.9.0/24         │◄═══ Private Link ════│   pe-to-pls                   │
+ │   pls-web (NAT IP 10.10.9.x)  │                      └───────────────────────────────┘
+ └───────────────────────────────┘
+```
+
+**Yêu cầu:**
+
+1. Tạo `vnet-provider` (`10.10.0.0/16`) với `snet-backend` (`10.10.1.0/24`) và `snet-pls` (`10.10.9.0/24`).
+2. Tạo `vnet-consumer` cũng `10.10.0.0/16` (**trùng address space**) với `snet-client` và `snet-pe` (`10.10.2.0/24`).
+3. **Thử peering** `vnet-provider` với `vnet-consumer`: ghi lại lỗi (address space overlap). Đây là lý do cần PLS.
+4. Tạo 2 VM Ubuntu trong `snet-backend`, **không Public IP**, in ra tên VM trên trang nginx (dùng cloud-init hoặc `az vm run-command`, vì không có Public IP/outbound thì cài nginx cần NAT Gateway hoặc image sẵn nginx).
+5. Tạo **Standard Internal LB** `ilb-web` với backend pool chứa 2 VM, probe TCP 80, rule TCP 80 → 80.
+6. Gọi thử từ một VM trong `vnet-provider` tới frontend IP của LB: thấy trang nginx luân phiên.
+7. Tắt **private link service network policy** trên `snet-pls`, tạo **PLS** `pls-web` gắn vào frontend của `ilb-web`, **Visibility = Role-based access control only**, **không auto-approval**.
+8. Ở `vnet-consumer` tạo PE `pe-to-pls` trong `snet-pe`, **Connect by resource ID or alias**, điền Resource ID của PLS và Request message. Ghi lại trạng thái **Pending**.
+9. Từ VM `vm-client`, thử `curl http://<IP của PE>`: **không thông** vì chưa duyệt. Ghi lại triệu chứng.
+10. Quay lại `pls-web` → **Private endpoint connections** → **Approve**. Kiểm tra PE chuyển **Approved**.
+11. `curl http://<IP của PE>` nhiều lần: thấy phản hồi từ cả 2 VM backend.
+12. Trên VM backend xem log nginx (`/var/log/nginx/access.log`): **IP nguồn là NAT IP** (`10.10.9.x`) chứ không phải IP của `vm-client`.
+13. Dọn dẹp: xoá resource group.
+
+**Gợi ý lệnh:** xem mục 8 (Tạo bằng Azure CLI).
+
+**Câu hỏi suy nghĩ:**
+
+- Vì sao hai VNet trùng address space vẫn dùng được PLS nhưng peering thì không?
+- Vì sao backend chỉ thấy NAT IP? Làm sao biết client thật?
+- Khi PE còn **Pending**, tài nguyên nào đã được tạo, tài nguyên nào chưa có tác dụng?
+- Nếu quên tắt *private link service network policy* trên subnet NAT, chuyện gì xảy ra?
+
+### Bài PLS-2. Duyệt, từ chối và tự động duyệt kết nối
+
+**Mục tiêu:** làm chủ vòng đời kết nối và visibility/auto-approval.
+
+**Yêu cầu:** dùng hạ tầng của PLS-1.
+
+1. Từ `pls-web` xem **Private endpoint connections**, ghi lại tên kết nối và trạng thái.
+2. Bấm **Reject** kết nối đang Approved. `curl` từ `vm-client`: phải **thất bại**. Xem trạng thái phía **PE** của consumer.
+3. **Approve lại** và kiểm tra `curl` hoạt động.
+4. Tạo thêm một PE thứ hai `pe-to-pls-2` ở `snet-pe` (hoặc ở subnet khác của `vnet-consumer`). Ghi lại trạng thái. Có được **Pending** hay không?
+5. Vào PLS → **Access security**, thêm **subscription ID** của chính bạn vào **Auto-approval**. Tạo PE thứ ba `pe-to-pls-3`: phải tự **Approved**.
+6. Đổi **Visibility** sang **Restricted by subscription** (liệt kê subscription của bạn) và thử tạo PE bằng **alias**. Lưu ý: nếu chỉ có **một subscription**, bạn chưa thể kiểm chứng trường hợp bị từ chối.
+7. Xoá `pe-to-pls-2` ở phía consumer, xem trạng thái dòng đó ở phía provider (**Disconnected**) rồi **Remove**.
+8. Dọn dẹp.
+
+**Câu hỏi suy nghĩ:**
+
+- Ai là người xoá được kết nối: consumer, provider hay cả hai? Hậu quả khác nhau thế nào?
+- Vì sao nên bắt đầu **không auto-approve**?
+- Nếu bạn là SaaS vendor có 100 khách hàng, quản lý duyệt kết nối thế nào cho an toàn?
+
+### Bài PLS-3. Proxy Protocol v2 và NAT IP
+
+**Mục tiêu:** hiểu vì sao backend thấy IP lạ và cách lấy IP gốc/LinkID.
+
+**Yêu cầu:** dùng hạ tầng của PLS-1.
+
+1. Trên `pls-web` ghi lại **NAT IP**. Đối chiếu với IP nguồn trong `access.log` nginx.
+2. Thêm **NAT IP thứ hai** vào PLS. Quan sát: thêm NAT IP thì có thay đổi IP nguồn phía backend không? Vì sao nên thêm nhiều NAT IP?
+3. Bật **TCP Proxy V2** trên PLS **mà chưa sửa nginx**. `curl` từ client: ghi lại lỗi (kết nối đứt hoặc 400).
+4. Sửa nginx để nghe với proxy protocol:
+
+   ```nginx
+   server {
+       listen 80 proxy_protocol;
+       set_real_ip_from 10.10.9.0/24;
+       real_ip_header proxy_protocol;
+       ...
+   }
+   ```
+
+   Gọi lại: log nginx phải hiển thị **IP gốc** của `vm-client`.
+5. Tìm **LinkID** trong header (cần xem tài liệu về định dạng TLV của Azure). Giải thích dùng LinkID để làm gì (nhận diện **khách hàng nào** qua PE nào).
+6. Tắt Proxy Protocol, kiểm tra nginx lại cấu hình bình thường.
+7. Dọn dẹp.
+
+**Câu hỏi suy nghĩ:**
+
+- Vì sao PLS không đơn giản "trong suốt" giữ nguyên IP nguồn?
+- Rủi ro khi bật Proxy Protocol trên dịch vụ mà không phải mọi backend đều hỗ trợ?
+- Với dịch vụ HTTP, so sánh dùng **Proxy Protocol** với header `X-Forwarded-For` ở Application Gateway/Front Door.
+
+### Bài PLS-4 (nâng cao). Front Door Premium hoặc DNS riêng cho PLS
+
+**Mục tiêu:** liên hệ PLS với tình huống thật.
+
+Chọn **một** trong hai:
+
+1. **DNS:** tạo Private DNS zone `internal.contoso.lab` trong `vnet-consumer`, A record `web` trỏ về IP của PE, link vào VNet. Từ `vm-client` `curl http://web.internal.contoso.lab`.
+2. **Front Door Premium (tốn tiền, chỉ làm nếu muốn):** tạo Front Door Premium, origin trỏ tới PLS (bật *Private Link*), quan sát kết nối **Pending** ở PLS, duyệt, rồi truy cập qua `*.azurefd.net`. Front Door Premium khoảng **$330/tháng**, **xoá ngay sau khi test**.
+
+## Tóm tắt nhanh Private Link Service
+
+- **PLS = phía provider** của Private Link: công bố một dịch vụ sau **Standard Load Balancer** để VNet khác tạo **PE** tới.
+- Consumer dùng **Resource ID hoặc alias**; **một chiều**, qua backbone Microsoft, không cần Internet, peering hay VPN.
+- Backend thấy **NAT IP** của PLS chứ không thấy client thật; muốn IP gốc thì bật **TCP Proxy Protocol v2** (app phải đọc được).
+- **Subnet NAT** phải tắt *Private Link Service network policy*. Cần thêm **NAT IP** khi nhiều kết nối đồng thời.
+- Kiểm soát bằng **Visibility** (RBAC only, theo subscription, anyone with alias) và **Auto-approval**; trạng thái **Pending → Approved/Rejected → Disconnected**.
+- **Pending connection** = provider chưa duyệt; vào PLS (hoặc tài nguyên đích) → *Private endpoint connections* → **Approve**.
+- Giải quyết được tình huống **trùng address space**, **khác tenant**, chỉ muốn **mở một dịch vụ** (không mở cả mạng).
+- PLS không có zone DNS `privatelink.*` sẵn: consumer tự thêm Private DNS hoặc dùng IP của PE.
+- Chi phí: PLS không tính giờ, nhưng có **LB, PE và phí dữ liệu**. Lab xong phải **xoá**.
+
+---
+
+# Bài tập thực hành Azure Networking (bài 1–16)
+
+> Các bài tập này được chuyển từ file `bai-tap-network.md` vào đây. Bài tập riêng của từng dịch vụ (RT, RS, PE, PLS) nằm ở cuối từng phần phía trên.
+
+- **Phần 1 (bài 1–10):** nền tảng VNet và các dịch vụ mạng.
+- **Phần 2 (bài 11–16):** external access, xem lý thuyết ở mục "Các cách truy cập từ bên ngoài" phía trên.
+
+### Lưu ý về giá
+
+- Giá là **ước tính theo USD, pay-as-you-go, region Mỹ/châu Á phổ biến** (tham khảo giữa 2025). Giá thực tế thay đổi theo region và thời điểm.
+- **Hãy kiểm tra lại bằng [Azure Pricing Calculator](https://azure.microsoft.com/pricing/calculator/)** trước khi làm.
+- Cột "Làm 2 giờ" là chi phí nếu bạn tạo, thực hành khoảng 2 giờ rồi **xoá ngay**. Cột "Để quên 1 tháng" cho thấy rủi ro nếu không dọn.
+- Mỗi bài tập đều có bước dọn bằng cách xoá resource group: `az group delete -n <rg> --yes --no-wait`.
+- Nên đặt **Budget + alert** (Cost Management) ở mức 5–10 USD trước khi bắt đầu.
+
+### Bảng tổng hợp
+
+| # | Bài tập | Tài nguyên tính tiền chính | Làm 2 giờ | Để quên 1 tháng |
+| --- | --- | --- | --- | --- |
+| 1 | VNet và subnet | Không có | **$0** | $0 |
+| 2 | NSG cho subnet | Không có (VM thử nghiệm xem bài 3) | **$0** | $0 |
+| 3 | Hai VM trong cùng VNet | 2 VM B1s + 2 đĩa | **~$0.05** | ~$20 |
+| 4 | VNet peering | 2 VM B1s + traffic peering | **~$0.06** | ~$21 |
+| 5 | Azure Bastion (Developer SKU) | VM B1s | **~$0.03** | ~$10 |
+| 6 | Load Balancer Standard | LB + Public IP + 2 VM B1s | **~$0.12** | ~$45 |
+| 7 | NAT Gateway | NAT GW + Public IP + VM B1s | **~$0.15** | ~$45 |
+| 8 | Private Endpoint tới Storage + Private DNS | Private Endpoint + DNS zone + Storage | **~$0.03** | ~$9 |
+| 9 | VPN Gateway Site-to-Site (Basic) | VPN Gateway + Public IP | **~$0.10** | ~$31 |
+| 10 | Application Gateway WAF v2 | App Gateway + Public IP + VM | **~$0.95** | ~$330 |
+
+Tổng nếu làm cả 10 bài, mỗi bài 2 giờ và dọn sạch: khoảng **$1.5**.
+
+---
+
+### Bài 1. Tạo VNet và chia subnet
+
+**Mục tiêu:** hiểu address space và subnet.
+
+**Chi phí:** $0 (VNet, subnet miễn phí).
+
+**Yêu cầu:**
+1. Tạo VNet `vnet-lab` với address space `10.10.0.0/16` ở một region.
+2. Tạo 3 subnet: `snet-web` `10.10.1.0/24`, `snet-app` `10.10.2.0/24`, `snet-db` `10.10.3.0/24`.
+3. Thử tạo một subnet `/30`. Quan sát lỗi hoặc kết quả.
+4. Tạo subnet `/29` và ghi lại có bao nhiêu IP dùng được (đáp án ở mục *Vì sao /29 chỉ còn 3 IP?* phía trên).
+5. Thêm address space thứ hai `192.168.0.0/24` vào VNet.
+
+**Câu hỏi:** vì sao VNet không thể trải trên nhiều region?
+
+---
+
+### Bài 2. Network Security Group (NSG)
+
+**Mục tiêu:** lọc traffic theo rule và priority.
+
+**Chi phí:** $0 (NSG miễn phí).
+
+**Yêu cầu:**
+1. Tạo `nsg-web` gắn vào `snet-web`: cho phép TCP 80 và 443 từ Internet, chặn mọi thứ khác từ Internet.
+2. Tạo `nsg-db` gắn vào `snet-db`: chỉ cho phép TCP 1433 từ `snet-app`.
+3. Dùng **Application Security Group** thay cho dải IP trong một rule.
+4. Giải thích thứ tự ưu tiên giữa rule của bạn và các default rule (65000, 65001, 65500).
+
+---
+
+### Bài 3. Hai VM giao tiếp trong cùng VNet
+
+**Mục tiêu:** kiểm tra kết nối nội bộ và vai trò của NSG.
+
+**Chi phí:** 2 VM B1s Linux khoảng $0.0104/giờ mỗi VM, cộng đĩa. Làm 2 giờ khoảng **$0.05**.
+
+**Yêu cầu:**
+1. Tạo 2 VM Linux, một ở `snet-web`, một ở `snet-app`, **không gán public IP** cho VM thứ hai.
+2. Từ VM thứ nhất, `ping` và `ssh` sang VM thứ hai bằng private IP.
+3. Thêm rule NSG chặn ICMP, kiểm tra lại.
+4. Dùng **Network Watcher → IP flow verify** để xem rule nào chặn.
+
+**Dọn dẹp:** xoá resource group. Đĩa và NIC cũng tính tiền nếu để lại.
+
+---
+
+### Bài 4. VNet Peering
+
+**Mục tiêu:** kết nối hai VNet khác nhau.
+
+**Chi phí:** peering cùng region khoảng **$0.01/GB mỗi chiều**; truyền vài MB gần như $0. Cộng 2 VM B1s: khoảng **$0.06**. Peering khác region đắt hơn (khoảng $0.035–$0.09/GB).
+
+**Yêu cầu:**
+1. Tạo `vnet-a` `10.20.0.0/16` và `vnet-b` `10.30.0.0/16`, mỗi VNet một VM.
+2. Thử peering khi tạo VNet thứ ba `10.20.0.0/16` (trùng dải) và ghi lại lỗi.
+3. Tạo peering hai chiều giữa `vnet-a` và `vnet-b`, ping giữa hai VM.
+4. Peering có **transitive** không? Tạo `vnet-c` peering với `vnet-b` rồi kiểm tra `vnet-a` → `vnet-c`.
+
+---
+
+### Bài 5. Truy cập VM an toàn bằng Azure Bastion
+
+**Mục tiêu:** SSH/RDP không cần public IP.
+
+**Chi phí:** dùng **Bastion Developer SKU** (miễn phí, có ở một số region). Bastion **Basic khoảng $0.19/giờ (~$139/tháng)** và Standard đắt hơn, **tránh dùng nếu chỉ để học**. VM B1s: tổng **~$0.03**.
+
+**Yêu cầu:**
+1. Tạo VM không có public IP.
+2. Kết nối qua Bastion Developer từ Azure Portal.
+3. Giải thích vì sao Bastion Basic/Standard cần subnet riêng `AzureBastionSubnet` (tối thiểu /26), còn Developer thì không.
+
+**Dọn dẹp:** nếu lỡ tạo Bastion Basic, xoá ngay sau khi test.
+
+---
+
+### Bài 6. Standard Load Balancer
+
+**Mục tiêu:** cân bằng tải cho hai web server.
+
+**Chi phí:** Standard LB khoảng $0.025/giờ + $0.005/GB xử lý, Public IP Standard khoảng $0.005/giờ, 2 VM B1s khoảng $0.02/giờ. Làm 2 giờ khoảng **$0.12**. Để quên 1 tháng khoảng **$45**.
+
+**Yêu cầu:**
+1. Tạo 2 VM cài nginx trong một availability set hoặc khác zone.
+2. Tạo Public LB, backend pool, health probe HTTP 80 và load-balancing rule.
+3. Truy cập public IP nhiều lần, thấy phản hồi luân phiên giữa hai VM.
+4. Tắt nginx trên một VM, quan sát health probe loại VM đó.
+
+**Lưu ý:** Basic LB đã bị Azure ngừng hỗ trợ, nên dùng Standard.
+
+---
+
+### Bài 7. NAT Gateway cho outbound
+
+**Mục tiêu:** cố định public IP khi VM đi ra Internet.
+
+**Chi phí:** NAT Gateway khoảng $0.045/giờ + $0.045/GB, Public IP khoảng $0.005/giờ, VM B1s. Làm 2 giờ khoảng **$0.15**. Để quên 1 tháng khoảng **$45**.
+
+**Yêu cầu:**
+1. VM trong `snet-app` không có public IP, chạy `curl ifconfig.me` và ghi lại IP outbound mặc định.
+2. Tạo NAT Gateway, gắn Public IP và gắn vào `snet-app`.
+3. Chạy lại `curl ifconfig.me`, so sánh và đối chiếu với Public IP của NAT Gateway.
+
+---
+
+### Bài 8. Private Endpoint và Private DNS
+
+**Mục tiêu:** truy cập Storage qua IP private.
+
+**Chi phí:** Private Endpoint khoảng $0.01/giờ + $0.01/GB, Private DNS zone khoảng $0.50/tháng, Storage vài cent. Làm 2 giờ khoảng **$0.03**. Để quên 1 tháng khoảng **$9**.
+
+**Yêu cầu:**
+1. Tạo Storage account (LRS) và một VM trong VNet.
+2. Tạo Private Endpoint cho dịch vụ `blob` trong `snet-db`.
+3. Tạo Private DNS zone `privatelink.blob.core.windows.net` và link vào VNet.
+4. Từ VM chạy `nslookup <tên-storage>.blob.core.windows.net`. Kết quả phải là IP private `10.10.3.x`.
+5. Tắt public network access của Storage và kiểm tra VM vẫn truy cập được.
+
+---
+
+### Bài 9. VPN Gateway Site-to-Site (mô phỏng giữa hai VNet)
+
+**Mục tiêu:** hiểu VPN Gateway và GatewaySubnet.
+
+**Chi phí:** VPN Gateway **Basic khoảng $0.04/giờ (~$27/tháng)**, Public IP khoảng $0.005/giờ. Làm 2 giờ khoảng **$0.10**. Các SKU VpnGw1 trở lên khoảng $0.19/giờ (~$138/tháng) trở lên. Tạo gateway **mất 30–45 phút**, nhưng thời gian đó vẫn tính tiền.
+
+**Yêu cầu:**
+1. Tạo `GatewaySubnet` `/27` trong hai VNet ở hai region.
+2. Tạo VPN Gateway ở mỗi bên, tạo connection kiểu **VNet-to-VNet**.
+3. Ping giữa hai VM qua private IP.
+4. Ghi lại: egress giữa các region tính phí theo GB.
+
+**Dọn dẹp:** gateway nên xoá ngay sau bài tập. Giá tính theo giờ dù không có traffic.
+
+---
+
+### Bài 10. Application Gateway với WAF
+
+**Mục tiêu:** Layer 7 load balancing và web application firewall.
+
+**Chi phí:** Application Gateway WAF v2 khoảng **$0.443/giờ cố định + Capacity Units (~$0.0144/CU/giờ)**, Public IP khoảng $0.005/giờ. Làm 2 giờ khoảng **$0.95**. Để quên 1 tháng khoảng **$330**, đây là bài **đắt nhất**, hãy dọn ngay.
+
+**Yêu cầu:**
+1. Tạo subnet `snet-agw` `/24` riêng cho Application Gateway.
+2. Tạo Application Gateway WAF v2 với backend là VM nginx.
+3. Thêm path-based routing: `/images/*` và `/api/*` đến hai backend pool khác nhau.
+4. Bật WAF ở chế độ **Prevention** với OWASP, thử gửi `?id=1' OR '1'='1` và kiểm tra bị chặn (HTTP 403).
+5. So sánh với Load Balancer ở bài 6: khi nào chọn cái nào?
+
+---
+
+## Phần 2. External access
+
+Phần 1 đã có các cách: Bastion (bài 5), Load Balancer (bài 6), NAT Gateway (bài 7), VPN Site-to-Site (bài 9), Application Gateway (bài 10). Phần này bổ sung các cách còn lại.
+
+| # | Bài tập | Chiều traffic | Tài nguyên tính tiền chính | Làm 2 giờ | Để quên 1 tháng |
+| --- | --- | --- | --- | --- | --- |
+| 11 | Public IP trên VM + NSG giới hạn IP | Inbound | VM B1s + Public IP | **~$0.03** | ~$12 |
+| 12 | Default outbound và private subnet | Outbound | VM B1s | **~$0.03** | ~$10 |
+| 13 | Azure Firewall Basic: DNAT và lọc outbound | Inbound + Outbound | Firewall Basic + 2 Public IP + VM | **~$0.85** | ~$300 |
+| 14 | Azure Front Door Standard | Inbound (global) | Front Door base fee + VM | **~$0.12** | ~$45 |
+| 15 | Traffic Manager giữa hai region | Inbound (DNS) | 2 App Service F1 (free) + health check | **~$0** | ~$1 |
+| 16 | VPN Point-to-Site | Hybrid | VPN Gateway Basic + Public IP | **~$0.10** | ~$31 |
+
+Tổng phần 2 nếu làm mỗi bài 2 giờ và dọn sạch: khoảng **$1.2**. Bài 13 chiếm phần lớn chi phí.
+
+---
+
+### Bài 11. Public IP trên VM và giới hạn bằng NSG
+
+**Mục tiêu:** hiểu cách đơn giản nhất để mở VM ra Internet và rủi ro đi kèm.
+
+**Chi phí:** VM B1s khoảng $0.0104/giờ, Public IP Standard khoảng $0.005/giờ. Làm 2 giờ khoảng **$0.03**.
+
+**Yêu cầu:**
+1. Tạo VM Linux có Public IP Standard, cài nginx.
+2. Thử truy cập `http://<public-ip>`. Quan sát: Public IP Standard **mặc định chặn inbound** cho đến khi NSG cho phép.
+3. Tạo rule NSG cho phép TCP 80 từ mọi nơi, và TCP 22 **chỉ từ IP của bạn** (xem bằng `curl ifconfig.me`).
+4. Sau 30 phút, vào **Network Watcher → NSG flow logs** hoặc xem `/var/log/auth.log` trên VM: có bao nhiêu lần dò SSH từ IP lạ?
+5. Gỡ Public IP khỏi NIC, chuyển sang truy cập qua Bastion (bài 5).
+
+**Câu hỏi:** vì sao không nên mở cổng 22/3389 ra `0.0.0.0/0`?
+
+---
+
+### Bài 12. Default outbound access và private subnet
+
+**Mục tiêu:** hiểu VM đi ra Internet bằng IP nào khi không cấu hình gì.
+
+**Chi phí:** VM B1s. Làm 2 giờ khoảng **$0.03**.
+
+**Yêu cầu:**
+1. Tạo subnet `snet-public` bình thường và subnet `snet-private` với tuỳ chọn **Private subnet** (`--default-outbound false`).
+2. Tạo VM không có Public IP trong mỗi subnet.
+3. Trên mỗi VM chạy `curl -m 10 ifconfig.me`. VM ở subnet private phải **không ra được Internet**.
+4. Khởi động lại VM ở `snet-public` (Stop/Deallocate rồi Start), chạy lại lệnh: IP outbound có thay đổi không?
+5. Gắn NAT Gateway (bài 7) vào `snet-private` và kiểm tra lại.
+
+**Lưu ý:** VNet mới có thể đã mặc định là private subnet tuỳ phiên bản API. Ghi lại hành vi bạn thấy.
+
+---
+
+### Bài 13. Azure Firewall Basic: DNAT và lọc outbound
+
+**Mục tiêu:** dùng firewall làm cửa vào và cửa ra tập trung.
+
+**Chi phí:** Azure Firewall **Basic khoảng $0.395/giờ + $0.065/GB**, 2 Public IP (firewall và management) khoảng $0.01/giờ, VM B1s. Làm 2 giờ khoảng **$0.85**. Để quên 1 tháng khoảng **$300**. Firewall Standard khoảng $1.25/giờ (~$900/tháng), **không dùng cho lab**.
+
+**Yêu cầu:**
+1. Tạo `AzureFirewallSubnet` `/26` và `AzureFirewallManagementSubnet` `/26` (Basic SKU bắt buộc).
+2. Tạo Azure Firewall Basic kèm Firewall Policy.
+3. Tạo VM nginx không có Public IP trong `snet-web`.
+4. **Inbound:** thêm DNAT rule `<firewall-public-ip>:8080 → <vm-private-ip>:80`, truy cập thử từ trình duyệt.
+5. **Outbound:** tạo route table với route `0.0.0.0/0 → <firewall-private-ip>` gắn vào `snet-web`. Thêm application rule chỉ cho phép `*.ubuntu.com`.
+6. Trên VM: `sudo apt update` (thành công) và `curl https://www.google.com` (bị chặn).
+7. Xem log trong **Firewall → Logs**.
+
+**Dọn dẹp:** xoá ngay khi xong. Firewall tính tiền theo giờ dù không có traffic.
+
+---
+
+### Bài 14. Azure Front Door Standard
+
+**Mục tiêu:** điểm vào toàn cầu cho web app.
+
+**Chi phí:** Front Door Standard có **base fee khoảng $35/tháng** (tính theo giờ, khoảng $0.048/giờ) + phí request và dữ liệu (lab gần như $0), VM B1s + Public IP. Làm 2 giờ khoảng **$0.12**. Bản Premium có base fee khoảng $330/tháng, **không dùng cho lab**.
+
+**Yêu cầu:**
+1. Dùng VM nginx của bài 11 làm origin, hoặc tạo App Service F1 (miễn phí).
+2. Tạo Front Door profile Standard, endpoint, origin group với health probe.
+3. Truy cập qua `https://<endpoint>.azurefd.net`. Kiểm tra header phản hồi `x-azure-ref`.
+4. Giới hạn NSG của VM chỉ nhận traffic từ service tag **AzureFrontDoor.Backend**, rồi thử truy cập trực tiếp vào Public IP của VM (phải bị chặn).
+5. Thêm một origin thứ hai ở region khác, tắt origin đầu tiên và quan sát failover.
+
+---
+
+### Bài 15. Traffic Manager giữa hai region
+
+**Mục tiêu:** phân phối người dùng bằng DNS.
+
+**Chi phí:** Traffic Manager khoảng $0.54/triệu truy vấn DNS + khoảng $0.36/endpoint/tháng cho health check. Dùng 2 App Service **F1 (miễn phí)**. Làm 2 giờ khoảng **$0**.
+
+**Yêu cầu:**
+1. Tạo 2 App Service F1 ở 2 region, mỗi app hiển thị tên region của nó.
+2. Tạo Traffic Manager profile kiểu **Priority**, thêm 2 endpoint.
+3. Chạy `nslookup <tên>.trafficmanager.net` để xem CNAME trỏ về app nào.
+4. Dừng app ưu tiên 1, đợi health check, chạy lại `nslookup` (lưu ý TTL).
+5. Đổi sang kiểu **Performance** và **Weighted**, so sánh kết quả.
+
+**Câu hỏi:** vì sao Traffic Manager không thấy traffic HTTP thật, khác với Front Door?
+
+---
+
+### Bài 16. VPN Point-to-Site
+
+**Mục tiêu:** máy cá nhân kết nối vào VNet bằng IP private.
+
+**Chi phí:** VPN Gateway **Basic khoảng $0.04/giờ**, Public IP khoảng $0.005/giờ. Làm 2 giờ khoảng **$0.10** (tạo gateway mất 30–45 phút, vẫn tính tiền). VpnGw1 khoảng $0.19/giờ (~$138/tháng).
+
+**Yêu cầu:**
+1. Tạo `GatewaySubnet` `/27` và VPN Gateway Basic. Basic SKU **chỉ tạo được bằng CLI/PowerShell** và chỉ hỗ trợ **SSTP với chứng chỉ** cho P2S.
+2. Tạo root certificate và client certificate tự ký trên Windows bằng PowerShell (`New-SelfSignedCertificate`).
+3. Cấu hình P2S: address pool `172.16.201.0/24`, upload public key của root certificate.
+4. Tải VPN client, kết nối từ máy Windows của bạn.
+5. Chạy `ssh` vào VM bằng **private IP**, VM không có Public IP.
+6. Nếu muốn dùng OpenVPN hoặc Entra ID authentication thì cần VpnGw1 trở lên. Ghi lại chênh lệch giá.
+
+**Dọn dẹp:** xoá gateway ngay khi xong; xoá cả certificate trong `Cert:\CurrentUser\My` nếu không dùng nữa.
+
+---
+
+### Quy trình an toàn cho mỗi bài
+
+1. `az account show` để chắc chắn đúng subscription.
+2. Tạo mọi thứ trong **một resource group riêng** cho bài đó, tên dạng `rg-lab-bai01`.
+3. Với bài dùng Bicep/Terraform, chạy `what-if` hoặc `plan` trước.
+4. Xong bài, xoá resource group và kiểm tra lại trong Cost Management sau 24 giờ.
+
+### Thứ tự gợi ý
+
+Bài 1 → 2 → 3 → 4 → 5 (nền tảng, gần như miễn phí) → 6 → 7 → 8 (có phí nhỏ) → 9 → 10 (đắt nhất).
+
+Phần 2: Bài 11 → 12 → 15 (gần như miễn phí) → 14 → 16 → 13 (đắt nhất, làm cuối).
