@@ -3314,6 +3314,108 @@ az network private-endpoint show -g $RG -n pe-blob \
 
 > Phần này tổng hợp từ kiến thức về Azure, không lấy từ slide. Giá, giới hạn và tính năng thay đổi theo thời gian, hãy đối chiếu tài liệu chính thức. Các lệnh trong bài tập **chưa được chạy thử**. Phần *Private Endpoint* ở trên là phía **người dùng (consumer)**; phần này là phía **nhà cung cấp (provider)**.
 
+## 0. Giải thích dễ hiểu (đọc phần này trước)
+
+### Bài toán PLS giải quyết
+
+Bạn có một web service chạy trên VM trong VNet của bạn, và một công ty khác (khách hàng) muốn gọi vào dịch vụ đó. Có 3 cách:
+
+| Cách | Vấn đề |
+| --- | --- |
+| Mở Public IP cho cả thế giới | Không an toàn, traffic đi qua Internet |
+| VNet peering | Mở **cả mạng** cho họ, và address space không được trùng |
+| **Private Link Service** | Chỉ mở **đúng một dịch vụ**, đi đường riêng, không cần quan tâm họ dùng dải IP nào |
+
+### Provider và consumer
+
+Hai từ này chỉ là **vai trò**:
+
+- **Provider (nhà cung cấp):** bên **có dịch vụ** và muốn cho người khác dùng. Ví dụ bạn có web service.
+- **Consumer (người dùng):** bên **muốn gọi** dịch vụ đó. Ví dụ công ty khách hàng.
+
+Đây là hai VNet khác nhau. Có thể là hai công ty, hai subscription, hoặc hai VNet của chính bạn.
+
+> **Ví dụ nhà hàng:** provider là nhà hàng (có món ăn, tức dịch vụ). Consumer là khách. Khách không được vào bếp (không vào được mạng của nhà hàng), chỉ gọi món qua một **cửa sổ order**.
+
+### Hai thứ phải tạo
+
+| Tên | Ai tạo | Ví von | Nằm ở đâu |
+| --- | --- | --- | --- |
+| **Private Link Service (PLS)** | Provider | Cửa sổ order của nhà hàng, phía **trong** nhà hàng | VNet của provider |
+| **Private Endpoint (PE)** | Consumer | Một **đường dây điện thoại riêng** đặt trong nhà khách, nối thẳng tới cửa sổ order | VNet của consumer |
+
+- Provider tạo PLS để **công bố** dịch vụ.
+- Consumer tạo PE để **kết nối** tới PLS đó.
+- PE có một **IP private** thuộc VNet của consumer, ví dụ `10.2.1.5`. Với người dùng trong VNet đó, dịch vụ trông như một máy ở ngay trong mạng của họ.
+
+### Luồng traffic từng bước
+
+```
+CONSUMER (khách)                         PROVIDER (nhà cung cấp)
+
+VM client
+   │ gọi 10.2.1.5:80
+   ▼
+Private Endpoint (10.2.1.5)
+   │
+   ═══════ đường riêng của Microsoft ═══════►  Private Link Service
+                                                   │
+                                                   ▼
+                                           Standard Load Balancer
+                                              │            │
+                                              ▼            ▼
+                                           VM web 1     VM web 2
+```
+
+1. VM client của consumer gọi tới `10.2.1.5` (IP của PE). Với nó đây là một máy bình thường trong mạng.
+2. PE chuyển gói tin sang PLS qua **mạng nội bộ của Microsoft**, không ra Internet.
+3. PLS chuyển vào **Load Balancer** của provider.
+4. Load Balancer chia cho VM web 1 hoặc web 2.
+5. Phản hồi đi ngược lại đúng đường đó.
+
+**Vì sao cần Load Balancer?** Đây là quy định của Azure: PLS chỉ gắn được vào **frontend của Standard Load Balancer**. Dù chỉ có 1 VM, vẫn phải đặt LB phía trước.
+
+### "Một chiều" nghĩa là gì
+
+- Consumer **gọi được** provider.
+- Provider **không tự gọi ngược** vào mạng của consumer.
+- Provider cũng không nhìn thấy các máy khác trong VNet của consumer.
+
+Điều này an toàn cho cả hai bên: khách chỉ dùng được đúng món trên menu, còn provider không lộ gì của mình.
+
+### NAT IP: vì sao backend thấy IP lạ
+
+Giả sử `vm-client` có IP `10.2.1.8`. Khi gói tin đến VM web của provider, VM web **không thấy `10.2.1.8`**. Nó thấy một IP khác, ví dụ `10.1.9.4`, gọi là **NAT IP**.
+
+- **Vì sao:** PLS đổi địa chỉ nguồn của mọi gói tin thành NAT IP, lấy từ một subnet trong VNet của provider.
+- **Lợi ích:** hai bên **không cần** address space khác nhau. Dù cả hai cùng dùng `10.10.0.0/16` vẫn chạy được, và provider không cần biết consumer dùng dải IP nào.
+- **Cái giá:** nhìn log nginx, mọi khách đều có IP nguồn là NAT IP. Muốn biết khách thật là ai thì bật **Proxy Protocol v2**: PLS gắn thêm một "nhãn" chứa IP gốc vào đầu mỗi kết nối, nhưng nginx phải được cấu hình để đọc nhãn đó. Giai đoạn đầu chưa cần quan tâm.
+
+### Duyệt kết nối: Pending nghĩa là gì
+
+Khi consumer tạo PE trỏ tới PLS của bạn, Azure không cho vào ngay mà **hỏi provider**, giống khách gọi điện tới nhà hàng và chờ nhân viên bắt máy.
+
+| Trạng thái | Nghĩa là |
+| --- | --- |
+| **Pending** | Khách đã gọi, chờ provider đồng ý. **Chưa dùng được** |
+| **Approved** | Provider đã đồng ý. Dùng được |
+| **Rejected** | Provider từ chối |
+| **Disconnected** | Một bên đã xoá (consumer xoá PE, hoặc provider xoá PLS) |
+
+- **Auto-approval:** danh sách subscription được duyệt tự động, khỏi bấm tay. Công ty tin cậy thì thêm vào, người lạ thì để duyệt tay.
+- **Visibility:** ai được **thấy và tạo PE** tới PLS của bạn: chỉ người có quyền RBAC, chỉ subscription trong danh sách, hay bất kỳ ai biết **alias**.
+- **Alias:** một chuỗi tên dài, dùng khi consumer không có quyền đọc tài nguyên của bạn.
+
+### Cách nhớ
+
+- **Provider** có dịch vụ, tạo **PLS** (gắn vào Load Balancer).
+- **Consumer** muốn dùng, tạo **PE** (trỏ tới PLS bằng Resource ID hoặc alias).
+- Provider **duyệt** kết nối (Pending → Approved).
+- Traffic đi **một chiều**, consumer → provider, trong mạng Microsoft.
+- Backend của provider thấy **NAT IP** thay vì IP khách.
+
+Các mục từ 1 trở đi là phần chi tiết hơn.
+
 ## 1. Tổng quan
 
 - **Private Link Service (PLS)** cho phép bạn **công bố dịch vụ của chính mình** (chạy trên VM, VMSS, AKS... phía sau một **Standard Load Balancer**) để **VNet khác** truy cập bằng **IP private**, thông qua **Private Endpoint (PE)** của họ.
@@ -3635,7 +3737,7 @@ Chọn nhanh:
 **Yêu cầu:**
 
 1. Tạo `vnet-provider` (`10.10.0.0/16`) với `snet-backend` (`10.10.1.0/24`) và `snet-pls` (`10.10.9.0/24`).
-2. Tạo `vnet-consumer` cũng `10.10.0.0/16` (**trùng address space**) với `snet-client` và `snet-pe` (`10.10.2.0/24`).
+2. Tạo `vnet-consumer` cũng `10.10.0.0/16` (**trùng address space**) với `snet-client` (`10.10.1.0/24`) và `snet-pe` (`10.10.2.0/24`).
 3. **Thử peering** `vnet-provider` với `vnet-consumer`: ghi lại lỗi (address space overlap). Đây là lý do cần PLS.
 4. Tạo 2 VM Ubuntu trong `snet-backend`, **không Public IP**, in ra tên VM trên trang nginx (dùng cloud-init hoặc `az vm run-command`, vì không có Public IP/outbound thì cài nginx cần NAT Gateway hoặc image sẵn nginx).
 5. Tạo **Standard Internal LB** `ilb-web` với backend pool chứa 2 VM, probe TCP 80, rule TCP 80 → 80.
